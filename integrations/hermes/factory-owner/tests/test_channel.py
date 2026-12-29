@@ -1389,6 +1389,15 @@ class Notifier(Base):
         self.n.step(st, self.at("08:01"))
         self.assertEqual(sum("answered.json" in m["text"] for m in self.out()), 1)
 
+    def test_a_long_log_is_read_from_its_end(self):
+        with (self.d / "relay/relay.log").open("a") as h:
+            h.write("2026-12-24 11:00:00 é waiting 30 min\n" * 150_000 + "2026-12-24 12:00:00 goal reported done\n")
+        self.assertIn("finished", core.relay()["text"])
+        (self.d / "short.log").write_text("é one\ntwo\n")
+        self.assertEqual(core._tail(self.d / "short.log"), "é one\ntwo\n")
+        self.assertEqual(core._tail(self.d / "short.log", 6), "two\n")  # a line that was cut is left out
+        self.assertEqual(core._tail(self.d / "none.log"), "")
+
     def test_only_events_that_matter(self):
         st = self.n.load()
         st["sent"] = [a["key"] for a in core.load_asks()[0]]

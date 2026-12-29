@@ -427,7 +427,7 @@ def _tool(fn):
 
 def context() -> str:
     p, sent = core.pending(), []
-    for line in core._read(core.home() / "relay/sent.jsonl", 5_000_000).splitlines()[-3:]:
+    for line in core._tail(core.home() / "relay/sent.jsonl").splitlines()[-3:]:
         try:
             sent.append(json.loads(line)["text"][:700])
         except (ValueError, KeyError):

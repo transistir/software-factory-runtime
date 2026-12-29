@@ -78,6 +78,18 @@ def _read(path: Path, limit: int = 200_000) -> str:
         return ""
 
 
+def _tail(path: Path, limit: int = 200_000) -> str:
+    """The last whole lines of a log that only grows, at most limit bytes."""
+    try:
+        with path.open("rb") as f:
+            start = max(0, f.seek(0, os.SEEK_END) - limit)
+            f.seek(start)
+            data = f.read()
+    except OSError:
+        return ""
+    return (data.partition(b"\n")[2] if start else data).decode(errors="replace")
+
+
 def _write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + "." + secrets.token_hex(3) + ".tmp")
@@ -435,7 +447,7 @@ def approved_on_github(a: dict) -> bool:
 
 def relay() -> dict:
     """The worker's state in plain words."""
-    lines = [x for x in _read(home() / "relay/relay.log", 5_000_000).splitlines() if x.strip()]
+    lines = [x for x in _tail(home() / "relay/relay.log").splitlines() if x.strip()]
     last = lines[-1] if lines else ""
     t = last[:16]
     if (home() / "relay/STOP").exists():
