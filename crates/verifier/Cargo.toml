@@ -1,0 +1,19 @@
+[package]
+name = "factory-verifier"
+description = "Independent verifier: pinned plan, runner reports, gate and proof reports (part 07)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "verifier"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+factory-sandbox = { path = "../sandbox" }
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile.workspace = true

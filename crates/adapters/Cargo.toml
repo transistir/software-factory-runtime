@@ -1,0 +1,22 @@
+[package]
+name = "factory-adapters"
+description = "Adapters to outside systems; walking skeleton: the GitHub issue poll"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "adapters"
+
+[dependencies]
+factory-runtime = { path = "../runtime" }
+factory-sandbox = { path = "../sandbox" }
+serde_json.workspace = true
+ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
+
+[dev-dependencies]
+factory-broker = { path = "../broker" }
+factory-ledger = { path = "../ledger" }
+factory-policy = { path = "../policy" }
+tempfile.workspace = true

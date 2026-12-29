@@ -1,0 +1,29 @@
+[package]
+name = "factory-control-plane"
+description = "The control plane: one decision cycle that walks one issue through the skeleton stations (SK-01)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "control_plane"
+
+[dependencies]
+factory-adapters = { path = "../adapters" }
+factory-broker = { path = "../broker" }
+factory-effects = { path = "../effects" }
+factory-ledger = { path = "../ledger" }
+factory-policy = { path = "../policy" }
+factory-runtime = { path = "../runtime" }
+factory-sandbox = { path = "../sandbox" }
+factory-verifier = { path = "../verifier" }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+thiserror.workspace = true
+time = { workspace = true, features = ["parsing"] }
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

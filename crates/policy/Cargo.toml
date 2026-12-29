@@ -1,0 +1,22 @@
+[package]
+name = "factory-policy"
+description = "Policy file loader: TOML validated by JSON Schema, rule rows, and a small condition language (part 12)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "policy"
+
+[dependencies]
+jsonschema = { version = "0.33", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+thiserror.workspace = true
+time = { workspace = true, features = ["parsing"] }
+toml = "0.9"
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "factory-effects"
+description = "External effects: push to the factory fork and open the PR, as ledger destinations (part 17; M2-10)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "effects"
+
+[dependencies]
+factory-ledger = { path = "../ledger" }
+serde_json.workspace = true
+ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
+
+[dev-dependencies]
+factory-policy = { path = "../policy" }
+factory-runtime = { path = "../runtime" }
+tempfile.workspace = true

@@ -1,0 +1,88 @@
+{
+ "numTotalTestSuites": 3,
+ "numPassedTestSuites": 0,
+ "numFailedTestSuites": 3,
+ "numPendingTestSuites": 0,
+ "numTotalTests": 3,
+ "numPassedTests": 1,
+ "numFailedTests": 1,
+ "numPendingTests": 1,
+ "numTodoTests": 0,
+ "snapshot": {
+  "added": 0,
+  "failure": false,
+  "filesAdded": 0,
+  "filesRemoved": 0,
+  "filesRemovedList": [],
+  "filesUnmatched": 0,
+  "filesUpdated": 0,
+  "matched": 0,
+  "total": 0,
+  "unchecked": 0,
+  "uncheckedKeysByFile": [],
+  "unmatched": 0,
+  "updated": 0,
+  "didUpdate": false
+ },
+ "startTime": 1797276453812,
+ "success": false,
+ "testResults": [
+  {
+   "assertionResults": [
+    {
+     "ancestorTitles": [
+      "dates"
+     ],
+     "fullName": "dates formats",
+     "status": "passed",
+     "title": "formats",
+     "duration": 1.1286360000000002,
+     "failureMessages": [],
+     "meta": {},
+     "tags": [],
+     "benchmarks": []
+    },
+    {
+     "ancestorTitles": [
+      "dates"
+     ],
+     "fullName": "dates fails",
+     "status": "failed",
+     "title": "fails",
+     "duration": 3.551361,
+     "failureMessages": [
+      "AssertionError: expected 1 to be 2 // Object.is equality"
+     ],
+     "meta": {},
+     "tags": [],
+     "benchmarks": []
+    },
+    {
+     "ancestorTitles": [
+      "dates"
+     ],
+     "fullName": "dates skipped",
+     "status": "skipped",
+     "title": "skipped",
+     "failureMessages": [],
+     "meta": {},
+     "tags": [],
+     "benchmarks": []
+    }
+   ],
+   "startTime": 1797276453904,
+   "endTime": 1797276453908.5513,
+   "status": "failed",
+   "message": "",
+   "name": "/work/src/a.test.ts"
+  },
+  {
+   "assertionResults": [],
+   "startTime": 1797276453812,
+   "endTime": 1797276453812,
+   "status": "failed",
+   "message": "Cannot find module './missing' imported from /work/src/b.test.ts",
+   "name": "/work/src/b.test.ts"
+  }
+ ]
+}

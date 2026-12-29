@@ -1,0 +1,71 @@
+# The factory's policy file (spec part 12). Changed only by a reviewed pull request
+# merged by a person. Each merged version gets a higher number, and every decision
+# records the version it used.
+#
+# Walking skeleton (SK): this is the thinnest version. It holds the one pilot
+# repository and the one build rule. The other default dials of part 12 arrive with
+# M0-03; a key left out takes its default from the part 12 table.
+version = 6
+
+[repos."luandro/guia-la"]
+data_class = "public"        # public | internal | private | security
+owners = ["luandro"]         # GitHub logins whose labels count; anyone else's label is context only
+autopilot_diff_limit = 150
+review_bots = "all"          # none | all: hear every review bot installed on the repository (owner, 2026-12-24)
+# Confirmed from the profile (targets/guia-la/profile.toml); a profile can never remove one.
+# The last group is what coding agents and hooks obey: a candidate that rewrites it would
+# steer every later attempt.
+protected_paths = [
+  "apps/api/src/auth/**", "packages/db/drizzle/**", ".github/**", "apps/app/eas.json",
+  ".claude/**", ".mcp.json", "**/AGENTS.md", "**/CLAUDE.md", "scripts/hooks/**",
+]
+
+[repos."luandro/guia-la".automation]   # ceiling only; the ledger holds the effective level
+maintenance = "autopilot"    # starts in shadow; autopilot only after an owner grant
+bug_reproduced = "autopilot"
+dependency_patch = "manual"  # new third-party code runs in CI and in the app; raise it only with evidence
+feature = "manual"
+vulnerability = "manual"
+security_incident = "manual"
+
+# Walking skeleton: one harness with one free model (owner, 2026-12-14: OpenCode). The model
+# comes from [build.source]; the one named here is the fallback. The model registry (M1-05)
+# replaces this table.
+[build]
+harness = "opencode"
+route = "openrouter"         # the broker route; free providers may train on inputs, so public data only
+model = "z-ai/glm-5.3:free"
+timeout_minutes = 60         # free models answer slowly: the first live build ran out of 30 while testing its fix
+
+# The default builder picks its model from the free-model-check report, whose path is
+# `free_models` in the run config. Only a model that OpenRouter lists at a price of zero and
+# that passed smoke is used, on public repositories only. Remove this table to build with the
+# model above and nothing else.
+[build.source]
+name = "free-models"
+max_age_minutes = 120        # an older report is not used, only the model above
+max_candidates = 3           # the most smoke runs one selection may start
+min_coding = 25              # the least llm-stats coding score of a model without a rank
+
+# A stronger second builder (owner, 2026-12-23: OpenCode Go, DeepSeek V4.1 Flash 1214), used
+# only when the owner asks for it with `--builder strong`. It needs its own smoke run, and a
+# new one whenever OpenCode points the id at another build of the model.
+[strong_build]
+harness = "opencode"
+route = "opencode-go"        # paid from the owner's OpenCode Go plan; public data only
+model = "deepseek-v4.1-flash"
+timeout_minutes = 30
+zero_retention_through = "2026-12-31" # inclusive UTC date from https://opencode.ai/docs/go/
+
+# Smoke, suites and shadow runs are jobs of the factory, not of an issue: they reserve
+# against this allowance and never against an issue's budget (part 13, Evaluation jobs).
+# Until live quota readings exist (M2), it is a fixed number of runs per UTC day.
+[evaluation]
+runs_per_day = 20
+
+# Routers: first match wins (part 12, Rule rows). Every row needs at least one fixture.
+[[routers.build]]
+id = "SK1"
+when = 'issue.repo == "luandro/guia-la" && issue.labels contains "factory:skeleton"'
+then = { action = "build" }
+fixtures = ["SK-01"]

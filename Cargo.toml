@@ -1,0 +1,25 @@
+# M0-01 "Ledger core" spike workspace (branch m0-ledger-spike).
+#
+# Dependencies are deliberately limited to: rusqlite (bundled), serde, serde_json,
+# thiserror, uuid, time, clap, and tempfile for tests (see [workspace.dependencies]).
+[workspace]
+resolver = "3"
+members = ["crates/ledger", "crates/policy", "crates/runtime", "crates/broker", "crates/adapters", "crates/sandbox", "crates/verifier", "crates/effects", "crates/control-plane", "crates/factory-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+# 1.89 is the first stable release with std::fs::File::try_lock, used for the
+# one-writer lock (ledger::writer_lock).
+rust-version = "1.89"
+publish = false
+
+[workspace.dependencies]
+clap = { version = "4", features = ["derive"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+time = { version = "0.3", features = ["formatting"] }
+uuid = { version = "1", features = ["v4", "serde"] }

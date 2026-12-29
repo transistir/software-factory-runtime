@@ -1,0 +1,7 @@
+# The follow-up role (spec part 08): what the build station asks a model to do with the
+# findings on a pull request the factory opened. See roles/builder/role.toml for the rules
+# every role follows.
+name = "follow-up"
+description = "Answers each finding on the factory's own pull request: a fix, why none is needed, or a note for later."
+inputs = ["repo", "number", "title", "body", "findings"]
+output = "Changed files in /work, uncommitted, and one answer per finding in /work/factory-answers.json."

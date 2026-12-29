@@ -1,0 +1,48 @@
+# Config for `factory run`, `factory confirm`, `factory merged` and `factory replay`.
+# Relative paths are relative to this file. Credentials are never in this file; they
+# come from the environment: FACTORY_GITHUB_TOKEN, FACTORY_FORK_TOKEN, OPENROUTER_API_KEY,
+# and OPENCODE_GO_API_KEY for `--builder strong`.
+ledger = "/var/lib/factory/ledger.db"
+policy = "../../policy/factory.toml"
+profile = "profile.toml"
+roles = "../../roles"                          # the factory's roles; never a target checkout
+label = "factory:skeleton"
+target_url = "https://github.com/luandro/guia-la.git"
+fork_url = "https://github.com/factory-fork/guia-la.git"   # the fork in the org you own
+fork_owner = "factory-fork"
+run_dir = "/var/lib/factory/runs"
+image = "factory/guia-la:warm"                 # built from Dockerfile, next to this file
+opencode = "/opt/factory/opencode"             # OpenCode 1.19.6 binary (opencode-linux-x64)
+forwarder = "/opt/factory/factory-forwarder"   # cargo build --release -p factory-sandbox
+# Every file the test runner's config or pnpm reads: the runner runs them as root in the
+# verifier, so a candidate that changes one is not comparable and is rejected.
+toolchain_files = ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", ".npmrc", ".pnpmfile.cjs", ".pnpmfile.mjs", "vitest.config.ts", "vitest.setup.ts"]
+verify_timeout_minutes = 20
+# The free-model-check report the policy's [build.source] reads. Without it only the model
+# named in the policy's [build] is a candidate.
+# free_models = "/home/you/.software-factory/free_models_junior.json"
+# disk_gib = 8                                 # disk each sandbox run may use up (default 8)
+
+# What you checked in guia-la's settings by hand (the GitHub reader of M0-06 replaces this).
+[observed]
+default_token_read_only = true
+secret_environments_need_reviewer = true
+connected_systems = ["github-actions", "eas-native-builds", "dependabot"]
+builds_fork_with_secrets = []
+# Every workflow in luandro/guia-la, read from its .github/workflows on 2026-12-18. None
+# uses pull_request_target. web-preview's PR jobs run only for branches of guia-la
+# itself, never for a fork's PR, and its Cloudflare token is used only by jobs that
+# check out the default branch.
+workflows = [
+  { path = ".github/workflows/ci.yml", triggers = ["pull_request", "push"], runs_pr_code = true },
+  { path = ".github/workflows/native-builds.yml", triggers = ["pull_request", "schedule", "workflow_dispatch"], runs_pr_code = true },
+  { path = ".github/workflows/web-preview.yml", triggers = ["pull_request", "schedule"], runs_pr_code = true },
+  { path = ".github/workflows/review.yml", triggers = ["issue_comment", "workflow_dispatch"], runs_pr_code = false },
+  { path = ".github/workflows/codeql.yml", triggers = ["schedule", "workflow_dispatch"], runs_pr_code = false },
+  { path = ".github/workflows/scheduled.yml", triggers = ["schedule", "workflow_dispatch"], runs_pr_code = false },
+  { path = ".github/workflows/budget-alert.yml", triggers = ["schedule", "workflow_dispatch"], runs_pr_code = false },
+  # Read from guia-la main b8adf1f on 2026-12-25: by hand or weekly only, no secrets.
+  { path = ".github/workflows/native-e2e.yml", triggers = ["schedule", "workflow_dispatch"], runs_pr_code = false },
+  # Read from guia-la main f6c3355 on 2026-12-27: by hand only, no secrets.
+  { path = ".github/workflows/native-e2e-ios.yml", triggers = ["workflow_dispatch"], runs_pr_code = false },
+]

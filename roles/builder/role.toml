@@ -1,0 +1,12 @@
+# The builder role (spec part 13, Role definitions): what the build station asks a model
+# to do. A role describes and never grants: it names no model, provider, tool permission
+# or rule row, and holds no repository facts. The loader refuses any other key.
+#
+# The role version is a hash over every file in this directory, and every attempt
+# records it. Roles are read only from the factory's own checkout, so a
+# `roles/builder/prompt.md` in a target repository has no effect (fixture MR12).
+name = "builder"
+description = "Writes a test that fails because of a reported bug, then the fix."
+# Each input appears in prompt.md as {name} and is filled in once, by the control plane.
+inputs = ["repo", "number", "title", "body"]
+output = "Changed files in /work, uncommitted. The control plane commits them."

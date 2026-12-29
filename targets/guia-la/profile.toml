@@ -1,0 +1,72 @@
+# Repository profile for luandro/guia-la (spec part 18). The profile describes; the
+# policy decides. It holds product facts only, never process rules, and it cannot
+# raise automation or remove protected paths.
+#
+# Walking skeleton: commands, proposed protected paths and the systems that run code
+# on a push or pull request. Module map, domain rules and tool sets come with M0-04.
+version = 1
+repo = "luandro/guia-la"
+base_branch = "main"
+provides = ["test"]          # expected later: build, run-app, feature-map (M2-18)
+
+# Proposed here, confirmed in policy/factory.toml.
+protected_paths = [
+  "apps/api/src/auth/**",
+  "packages/db/drizzle/**",
+  ".github/**",
+  "apps/app/eas.json",
+  ".claude/**",
+  ".mcp.json",
+  "**/AGENTS.md",
+  "**/CLAUDE.md",
+  "scripts/hooks/**",
+]
+
+[commands]
+install = "pnpm install --frozen-lockfile --offline --ignore-scripts --store-dir /opt/pnpm-store --package-import-method copy"  # no network in the sandbox; the warm image holds the store
+prepare = "pnpm compose --profile cotijuba-web"  # writes the git-ignored files the tests import; runs after install and in every verifier tree
+test = "pnpm vitest run"
+lint = "pnpm lint"
+typecheck = "pnpm typecheck"
+
+# Every system that runs code on a push or on a pull request, with its configuration
+# files. Each file must be a protected path in the policy, or the repository is
+# ineligible.
+[[systems]]
+name = "github-actions"
+runs_on = ["push", "pull_request", "issue_comment"]
+config = [".github/**"]
+
+[[systems]]
+name = "eas-native-builds"
+runs_on = ["pull_request"]
+config = [".github/**", "apps/app/eas.json"]
+
+[[systems]]
+name = "dependabot"
+runs_on = ["schedule"]
+config = [".github/**"]
+
+# Why a check can be red although the change is fine, from guia-la's ci.yml. The factory uses
+# it to explain a red check on its own pull request; it never makes a red check count as green.
+[ci]
+human_review = ["Visual baselines (not required)"]
+
+[[ci.aggregates]]            # the job `gate`, with the names of the jobs it needs
+check = "Fast gate"
+step = "Every fast job succeeded"
+sums_up = [
+  "Secret scan (trufflehog)", "Secret scan (gitleaks)", "Dependency review", "Docs checks",
+  "Workspace checks", "CodeQL analyze (actions)", "CodeQL analyze (javascript-typescript)",
+  "E2E (Playwright) and test report",
+]
+
+[[ci.steps]]                 # pnpm audit: a new advisory turns it red on every branch
+check = "Workspace checks"
+step = "Dependency audit (prod, high and above)"
+reads = ["**/package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", ".npmrc", ".pnpmfile.cjs", ".pnpmfile.mjs", ".github/**"]
+
+[[ci.steps]]                 # expo install --check: a new Expo patch release does the same
+check = "Workspace checks"
+step = "Expo dependency pin check"
+reads = ["**/package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", ".npmrc", ".pnpmfile.cjs", ".pnpmfile.mjs", "apps/app/app.config.*", ".github/**", "tools/**", "profiles/**"]

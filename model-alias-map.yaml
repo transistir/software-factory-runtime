@@ -1,0 +1,14 @@
+# Model ID alias map — version-controlled, git-reviewed (model-fit pipeline stage 2).
+# Maps models.dev-style ids/prefixes -> HuggingFace leaderboard modelId.
+# Only exact or alias-resolved identities ever get scores attached; anything
+# else stays "unresolved" in the proposal (docs/model-fit-pipeline-spec.md).
+#
+# Format: "<models.dev id or prefix>": "<hf modelId>"
+# Rules for adding an entry (PR review checklist):
+#   1. The hf modelId exists verbatim on the target leaderboard(s).
+#   2. Same model, not just similar name (watch version/variant suffixes).
+#   3. Cite evidence in the PR description (release notes, model card).
+#
+# Examples (remove the leading # to activate):
+# "zai/glm-5.3-flash": "zai-org/GLM-5.3-Flash"
+# "deepseek-ai/DeepSeek-V4.1-Flash": "deepseek-ai/DeepSeek-V4.1-Flash"

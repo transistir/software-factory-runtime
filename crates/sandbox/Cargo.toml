@@ -1,0 +1,22 @@
+[package]
+name = "factory-sandbox"
+description = "Sandbox adapter: one fresh container per attempt, no network, no secrets, broker socket only (part 17)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "sandbox"
+
+[[bin]]
+name = "factory-forwarder"
+path = "src/bin/factory-forwarder.rs"
+
+[dependencies]
+rustix = { version = "1", features = ["fs"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+factory-broker = { path = "../broker" }
+tempfile.workspace = true
