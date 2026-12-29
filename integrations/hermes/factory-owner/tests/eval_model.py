@@ -118,7 +118,7 @@ def run(profile, case):
     (d / "mvp.md").write_text("| Platform | Status | Artifact |\n|---|---|---|\n| Web | building | |\n| Android | not started | |\n| iPhone | not started | |\n")
     (d / "answers.md").write_text("# Answers from the owner\n")
     (d / "handoff.md").write_text("# Handoff\nWeb widgets are being connected to the Cotijuba build.\n")
-    (d / "relay/relay.log").write_text("2026-12-23 18:31:00 shift start: nodari (x)\n")
+    (d / "relay/relay.log").write_text("2026-12-23 18:31:00 shift start: second (x)\n")
     (d / "relay/shifts/a.jsonl").write_text(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "GLM is connecting the map widget to the web build."}]}}, separators=(",", ":")) + "\n")
     pull = {"number": 183, "title": "Transport images", "url": "https://github.com/luandro/guia-la/pull/183", "draft": False, "head": HEAD, "merge": "CLEAN", "threads": 0, "checks": {"ok": ["CI"], "bad": [], "wait": [], "optional_bad": []}, "review_clean": True, "seniors": 0, "comments": []}
     (d / "relay/github.json").write_text(json.dumps({"at": time.time(), "prs": [pull], "issues": [], "issue_count": 3, "runs": []}))

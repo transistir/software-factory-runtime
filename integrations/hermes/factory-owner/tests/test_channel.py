@@ -730,6 +730,7 @@ class Decisions(Base):
         self.assertIn("NOT recorded", self.tool()["state"])
         self.assertIn("Pull request #160, commit " + HEAD[:8], re.sub("<[^>]+>", "", self.shown()[2]))
         mod.press("f:y:" + core.pending()["id"], 5)
+        self.assertIn("Pull request #160, commit " + HEAD[:8], re.sub("<[^>]+>", "", [m["text"] for m in self.out() if "text" in m][-1]))
         cards.show("item:2")
         self.assertIn("Pull request #160, commit " + HEAD[:8], re.sub("<[^>]+>", "", self.shown()[2]))
 
@@ -951,18 +952,18 @@ class Decisions(Base):
     def test_secrets_are_never_recorded(self):
         for words in ("item 2 the password is hunter2222", "item 2 use 12345678" + ":AA" + "x" * 32):
             self.assertIn("error", self.say(words))
-        self.assertIn("error", mod.order({"text": "a senha é cotijuba123"}))
+        self.assertIn("error", mod.order({"text": "a senha é abacaxi123"}))
         self.assertNotIn("## ", self.answers())
 
     def test_secrets_never_reach_the_log(self):
         token = "12345678" + ":AA" + "x" * 32
-        for text in ("the password is hunter2222", "the password is: hunter2222", "a senha é cotijuba123", "x" * 280 + " " + token):
+        for text in ("the password is hunter2222", "the password is: hunter2222", "a senha é abacaxi123", "x" * 280 + " " + token):
             mod._tool(mod.order)({"text": text})
             mod._tool(mod.think)({"question": text})
             mod._tool(mod.answer)({"number": 2, "clear": True, "summary": text})
         core.audit("x", deep=[{"a": "the password is hunter2222"}])
         kept = "".join(f.read_text() for f in self.d.rglob("*") if f.is_file())
-        for secret in ("hunter2222", "cotijuba123", "12345678:"):
+        for secret in ("hunter2222", "abacaxi123", "12345678:"):
             self.assertNotIn(secret, kept)
         self.assertIn("looks like a password", (self.d / "relay/bridge.jsonl").read_text())
 
@@ -1397,12 +1398,14 @@ class Notifier(Base):
         self.assertEqual(core._tail(self.d / "short.log"), "é one\ntwo\n")
         self.assertEqual(core._tail(self.d / "short.log", 6), "two\n")  # a line that was cut is left out
         self.assertEqual(core._tail(self.d / "none.log"), "")
+        (self.d / "relay/sent.jsonl").write_text('{"text": "old card"}\n' * 260_000 + '{"text": "newest card"}\n')
+        self.assertIn("newest card", mod.context())
 
     def test_only_events_that_matter(self):
         st = self.n.load()
         st["sent"] = [a["key"] for a in core.load_asks()[0]]
         with (self.d / "relay/relay.log").open("a") as h:
-            h.write("t handing off to nodari\nt disk under 2 GB free, waiting 30 min\nt disk under 2 GB free, waiting 30 min\n")
+            h.write("t handing off to second\nt disk under 2 GB free, waiting 30 min\nt disk under 2 GB free, waiting 30 min\n")
         self.n.step(st, self.at("08:00"))
         self.n.step(st, self.at("08:01"))
         self.assertEqual(len(self.out()), 1)
