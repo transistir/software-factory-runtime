@@ -1,0 +1,35 @@
+# One project = one copy of this file, saved as project.toml in the Hermes profile. Facts and dials only, never a secret.
+schema_version = 1
+
+[project]
+name = "example"
+repo = "owner/example"                  # GitHub
+home = "~/.herdr-projects/example"      # the worker's notes: asks.toml, answers.md, handoff.md, relay/
+checkout = "~/dev/example"
+goal = "What finished means, in one line"
+
+[owner]
+telegram_id = "0"                       # only this account can ask, tap or answer
+github = ""                             # the account the owner comments with; empty means the owner of the repo
+
+[docs]
+handoff = "handoff.md"
+proof = "proof.md"                      # table: Platform | Status | Artifact
+answers = "answers.md"
+
+[gates]                                 # what is checked before a request reaches the owner
+review_bot = "chatgpt-codex-connector"
+senior_reviews = 2
+senior_reviewers = []                   # GitHub accounts whose "VERDICT: MERGE" counts; empty means owner.github
+optional_check = "(not required)"
+rules_url = ""                          # the page that lists what always needs a person
+
+[digest]
+at = "09:00"
+quiet_from = "22:00"
+quiet_to = "07:00"
+max_open = 5                            # above this, new requests wait for the morning
+
+[worker]
+start = ""                              # script that starts the worker after "resume"
+think = []                              # read-only command that takes a question on stdin

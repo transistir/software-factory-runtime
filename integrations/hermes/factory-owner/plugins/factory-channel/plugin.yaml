@@ -1,0 +1,4 @@
+name: factory-channel
+version: 0.1.0
+description: The factory's human channel on Telegram. Linked cards, one-tap decisions, typed records, and nothing else.
+author: luandro

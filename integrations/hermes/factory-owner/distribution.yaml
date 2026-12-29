@@ -1,0 +1,24 @@
+name: factory-owner
+version: 0.1.0
+description: "The factory's human channel for one owner and one project: linked overview, one-tap decisions, voice in English and Portuguese."
+hermes_requires: ">=0.22.0"
+author: luandro
+env_requires:
+  - name: TELEGRAM_BOT_TOKEN
+    description: Token from @BotFather, a bot of its own for each project
+  - name: TELEGRAM_ALLOWED_USERS
+    description: The owner's Telegram id, the same as owner.telegram_id in project.toml
+  - name: ZAI_API_KEY
+    description: Key for the main model
+  - name: OPENCODE_GO_API_KEY
+    description: Key for the fallback model
+  - name: GROQ_API_KEY
+    description: Key for voice transcription
+distribution_owned:
+  - SOUL.md
+  - skills
+  - plugins
+  - distribution.yaml
+  - README.md
+  - project.example.toml
+  - asks.example.toml

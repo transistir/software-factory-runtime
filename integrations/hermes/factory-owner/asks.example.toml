@@ -1,0 +1,43 @@
+# What the worker needs from the owner. The worker writes this file; the bot turns each entry into one message.
+# Every entry must be readable without opening anything. A broken entry is not sent: see asks-errors.txt.
+# Remove an entry when it is settled. Keep its id for its whole life and never reuse an id.
+# Keep it short: all its texts together may have 3,000 characters.
+# An answer belongs to the exact request. Change anything but when, not_ready or checked_by, and the owner is asked again.
+
+[[ask]]
+id = 1
+title = "Accept the 10 new tide screen images"
+when = "now"                            # now: holds up work | later | not_ready (then say why in not_ready)
+where = "github"                        # chat: buttons here | github: the owner's own comment | server: steps for the owner
+pr = 160                                # its checks, comments and reviews are read before the request is shown
+# comment_on = 75                       # instead of pr: where the comment goes when there is no open pull request
+sha = "a915a393"                        # needed with pr: the exact version this is about; the request is held when it changes
+why = "The tide screen is one of the five features. It adds reference pictures that later changes are compared with."
+blocks = "Merging the tide screen."
+done = "Agents built it, tested it and looked at three of the ten pictures."
+recommend = "Approve"
+reason = "The pictures are readable and marked as example data."
+rule = "Only you can accept new reference pictures."
+look = "https://github.com/owner/example/pull/160/files"
+paste = "I approve the 10 tide images at a915a393." # with pr, include at least the first 7 characters of sha
+# checked_by = "GPT-6.3 Astra, 24 Dec"  # only if a second model really checked the recommendation
+
+[[ask]]
+id = 2
+title = "Is example data fine for the first version?"
+when = "now"
+where = "chat"
+why = "Nobody has checked real boat times yet, and agents may not invent them."
+done = "The app shows a clear example label on every screen."
+recommend = "Yes, use labelled example data"
+reason = "It lets the work go on, and real data can replace it later."
+rule = "Only you can choose the source of real content."
+if_silent = "The label stays and nothing is released."
+
+[[ask.option]]                          # 1 to 4 options, the recommended one first
+label = "Example data is fine"
+answer = "Labelled example data is fine for the first version."
+
+[[ask.option]]
+label = "Wait for real data"
+answer = "Wait. I will name a person or source for the real data."

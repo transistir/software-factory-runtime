@@ -34,6 +34,16 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
 
+  factory-owner:
+    name: factory-owner tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      # Only Python's own library, as the profile needs on its server.
+      - run: python3 -m unittest discover -s integrations/hermes/factory-owner/tests
+
   docker:
     name: Docker tests
     runs-on: ubuntu-24.04
