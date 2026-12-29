@@ -1103,6 +1103,31 @@ fn an_unrelated_delivered_answer_keeps_the_missing_answers_hold() {
 }
 
 #[test]
+fn deleted_or_replaced_findings_with_missing_answers_get_no_merge_advice() {
+    for edited in [false, true] {
+        let mut w = world();
+        w.paid = true;
+        w.github.comment("luandro", "OWNER", "Is noon right?");
+        w.ends = vec![Round::NothingToChange(vec![])];
+        assert!(matches!(w.pass(), Followed::AskedOwner(_)));
+
+        if edited {
+            w.github.comments.borrow_mut()[0]["body"] = json!("Is midnight right?");
+            w.ends = vec![no_change("Midnight is right.")];
+            assert_eq!(w.pass(), Followed::Answered);
+        } else {
+            w.github.comments.borrow_mut().remove(0);
+        }
+        assert!(matches!(w.pass(), Followed::AskedOwner(_)));
+        assert_eq!(w.pass(), Followed::WaitsForOwner);
+        let said = w.github.said();
+        assert_eq!(said.len(), 2 + usize::from(edited));
+        assert!(!said.iter().any(|text| text.contains("Recommendation")));
+        assert_eq!(w.given.len(), 1 + usize::from(edited));
+    }
+}
+
+#[test]
 fn an_answer_github_never_received_blocks_the_card() {
     let mut w = world();
     w.github.comment("luandro", "OWNER", "Is noon right?");
@@ -2186,6 +2211,22 @@ fn a_paid_round_cut_off_at_midnight_goes_to_the_owner() {
     w.expires = false;
     assert_eq!(w.pass(), Followed::WaitsForOwner);
     assert_eq!((w.given.len(), w.github.said().len()), (1, 1));
+}
+
+#[test]
+fn a_paid_round_reports_retention_expiry_as_the_reason_it_stopped() {
+    let mut w = world();
+    w.github.comment("luandro", "OWNER", "Noon is wrong.");
+    (w.paid, w.expires) = (true, true);
+    w.ends = vec![Round::Stopped(Walked::Refused("expired".into()))];
+    assert!(matches!(w.pass(), Followed::AskedOwner(why) if why.contains("2000-01-01")));
+    let said = w.github.said();
+    assert_eq!(said.len(), 1);
+    assert!(
+        said[0].contains("zero-retention agreement expired"),
+        "{said:?}"
+    );
+    assert!(!said[0].contains("the build failed"));
 }
 
 /// The model had not worked: the round uses no limit up, and once the date is renewed the

@@ -53,6 +53,7 @@ const RED_UNCHANGED: &str = "A check is red, and the builder changed nothing for
 const ANSWERS_LOST: &str = "The factory was interrupted, and the answers to the findings are lost.";
 const MISSING_ANSWERS: &str =
     "Some answers did not arrive. Please read the open findings yourself and decide what to do.";
+const MISSING_FINDING_CHANGED: &str = "A finding whose answer was missing was edited or deleted. Please read the open findings yourself and decide what to do.";
 const BASE_WITHDRAWAL: &str =
     "The factory withdraws its merge recommendation because the base check failed.";
 
@@ -102,6 +103,7 @@ struct Reviews {
 #[derive(Default)]
 struct Answers {
     delivered: BTreeSet<String>,
+    missing: BTreeSet<String>,
     later: u64,
     missing_since: Option<u64>,
 }
@@ -308,14 +310,32 @@ impl One<'_> {
             adapters::pull::checks(self.out.issues, repo, commit).map_err(|e| read("checks", e))
         };
         let answers = self.delivered_answers(ledger)?;
-        let (comments, reviews) = self.comments(ledger, candidate, &answers.delivered)?;
+        let (comments, reviews, missing_gone) =
+            self.comments(ledger, candidate, &answers.delivered, &answers.missing)?;
         let seen = self.seen(ledger)?;
         let news = comments.iter().flat_map(keys).any(|k| !seen.contains(&k));
         if let Some(since) = answers.missing_since {
-            if let Some(asked) = self.ask_for_missing_answers(ledger, candidate, since)? {
+            if let Some(asked) = self.ask_for_missing_answers(
+                ledger,
+                candidate,
+                since,
+                "answers_missing",
+                MISSING_ANSWERS,
+            )? {
                 return Ok(asked);
             }
             if !news {
+                if missing_gone
+                    && let Some(asked) = self.ask_for_missing_answers(
+                        ledger,
+                        candidate,
+                        since,
+                        "answers_missing_changed",
+                        MISSING_FINDING_CHANGED,
+                    )?
+                {
+                    return Ok(asked);
+                }
                 return Ok(Followed::WaitsForOwner);
             }
         }
@@ -461,7 +481,7 @@ impl One<'_> {
             },
             None => Round::NothingToChange(answers),
         };
-        self.finish(ledger, used.started, given, used, true, result)
+        self.finish(ledger, used.started, given, used, true, None, result)
             .map(Some)
     }
 
@@ -488,16 +508,21 @@ impl One<'_> {
         // Whether the model did its work. Then whatever broke is no outage: another round would
         // pay for the same work again, so the owner is asked.
         let paid = used.counted > before.counted;
-        let result = match result {
+        let (result, retention) = match result {
             Err(WalkError::RetentionExpired(expired)) if !paid => {
                 return self.hold_for_retention(ledger, &given.commit, expired);
             }
-            Err(e) if paid => Round::Stopped(Walked::BuildFailed(e.to_string())),
-            result => result?,
+            Err(WalkError::RetentionExpired(expired)) => (
+                Round::Stopped(Walked::Refused(expired.to_string())),
+                Some(expired),
+            ),
+            Err(e) if paid => (Round::Stopped(Walked::BuildFailed(e.to_string())), None),
+            result => (result?, None),
         };
-        self.finish(ledger, n, given, &used, paid, result)
+        self.finish(ledger, n, given, &used, paid, retention, result)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish(
         &self,
         ledger: &mut Ledger,
@@ -505,6 +530,7 @@ impl One<'_> {
         given: Given,
         used: &Rounds,
         paid: bool,
+        retention: Option<RetentionExpired>,
         result: Round,
     ) -> Result<Followed, WalkError> {
         if matches!(
@@ -518,7 +544,13 @@ impl One<'_> {
             self.record(ledger, "answers_lost", &commit, (&given.keys, &[], 0), None)?;
             let answers = self.delivered_answers(ledger)?;
             if let Some(since) = answers.missing_since
-                && let Some(asked) = self.ask_for_missing_answers(ledger, &commit, since)?
+                && let Some(asked) = self.ask_for_missing_answers(
+                    ledger,
+                    &commit,
+                    since,
+                    "answers_missing",
+                    MISSING_ANSWERS,
+                )?
             {
                 return Ok(asked);
             }
@@ -624,6 +656,15 @@ impl One<'_> {
                     }
                     Walked::BuildFailed(why) => ("the build failed".into(), why),
                     Walked::EffectHeld(why) => ("the push was held back".into(), why),
+                    Walked::Refused(why) if retention.is_some() => {
+                        let public = match retention {
+                            Some(RetentionExpired::Missing) => {
+                                "no zero-retention agreement date is set"
+                            }
+                            _ => "the zero-retention agreement expired",
+                        };
+                        (public.into(), why)
+                    }
                     other => ("the factory stopped it".into(), format!("{other:?}")),
                 };
                 let text = format!("Follow-up round {of} pushed nothing: {public}. Please decide.");
@@ -650,25 +691,22 @@ impl One<'_> {
         ledger: &mut Ledger,
         candidate: &str,
         since: u64,
+        end: &str,
+        text: &str,
     ) -> Result<Option<Followed>, WalkError> {
         if self
             .outcomes(ledger)?
             .iter()
-            .any(|e| e.sequence > since && e.payload["end"] == "answers_missing")
+            .any(|e| e.sequence > since && e.payload["end"] == end)
         {
             return Ok(None);
         }
-        let card = format!("**Your decision is needed.** {MISSING_ANSWERS}");
-        self.record(
-            ledger,
-            "answers_missing",
-            candidate,
-            (&[], &[], 0),
-            Some(card),
-        )?;
-        Ok(Some(self.say(ledger, false)?.unwrap_or_else(|| {
-            Followed::AskedOwner(MISSING_ANSWERS.into())
-        })))
+        let card = format!("**Your decision is needed.** {text}");
+        self.record(ledger, end, candidate, (&[], &[], 0), Some(card))?;
+        Ok(Some(
+            self.say(ledger, false)?
+                .unwrap_or_else(|| Followed::AskedOwner(text.into())),
+        ))
     }
 
     fn hold_for_retention(
@@ -1352,6 +1390,7 @@ impl One<'_> {
         }
         Ok(Answers {
             delivered: answered,
+            missing: missing.into_iter().map(str::to_owned).collect(),
             later,
             missing_since,
         })
@@ -1373,10 +1412,11 @@ impl One<'_> {
         ledger: &Ledger,
         candidate: &str,
         answered: &BTreeSet<String>,
-    ) -> Result<(Vec<Comment>, Reviews), WalkError> {
+        missing: &BTreeSet<String>,
+    ) -> Result<(Vec<Comment>, Reviews, bool), WalkError> {
         let repo = &self.profile.repo;
         let Some(rules) = self.policy.repos.get(repo) else {
-            return Ok((vec![], Reviews::default()));
+            return Ok((vec![], Reviews::default(), false));
         };
         let all = adapters::pull::comments(self.out.issues, repo, self.pr.number)
             .map_err(|e| WalkError::Step(format!("comments: {e}")))?;
@@ -1410,7 +1450,8 @@ impl One<'_> {
         let others = all
             .iter()
             .any(|c| !c.is_bot && !c.by_owner(rules) && !c.body.trim().is_empty());
-        Ok((heard, Reviews { others, threads }))
+        let missing_gone = missing_finding_changed(missing, &all);
+        Ok((heard, Reviews { others, threads }, missing_gone))
     }
 
     /// The name of round `n`, also of its run directory.
@@ -1567,6 +1608,17 @@ fn checks_timed_out(event: &Event) -> bool {
 fn keys(comment: &Comment) -> Vec<String> {
     let keys = comment.keys();
     keys.iter().map(|k| format!("{k:?}")).collect()
+}
+
+/// Whether a finding whose answer is missing is gone from GitHub or was edited to
+/// different non-empty text. A temporarily blanked comment stays held.
+fn missing_finding_changed(missing: &BTreeSet<String>, all: &[Comment]) -> bool {
+    missing.iter().any(|missing_key| {
+        !all.iter().any(|c| {
+            missing_key.starts_with(&format!("({:?}, {}, ", c.place, c.id))
+                && (c.body.trim().is_empty() || keys(c).iter().any(|k| k == missing_key))
+        })
+    })
 }
 
 fn of_comment(comment: &Comment) -> Finding {
