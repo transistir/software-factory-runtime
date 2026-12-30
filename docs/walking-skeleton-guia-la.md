@@ -66,9 +66,9 @@ The factory asks GitHub for a new token before the old one's hour is over, so `f
 6. Stop `factory work` first and start it again afterwards. Look at the fork's settings once more and record it: `factory confirm targets/guia-la/factory-run.toml fork --by luandro`.
 7. Once a pull request from the App has gone through, delete the two old tokens on GitHub.
 
-An open pull request goes on under the new account: the factory still knows the comments it posted with your token. The App must never be in the policy's `owners`, or its labels and comments would count as yours; the factory refuses to start when it is. To go back, set the two tokens again and remove the two App settings.
+An open pull request goes on under the new account: the factory still knows the comments it posted with your token. The App must never be in the policy's `owners`, or its labels and comments would count as yours; the factory refuses to start when it is. It also refuses when the App is missing from one of the two repositories or lacks a permission there. To go back, run `factory follow-up` once, then set the two tokens again and remove the two App settings.
 
-Not tried on GitHub yet: that guia-la's checks start and its review bots answer on a pull request the App opened. If GitHub refuses a push because of a workflow file, the fork's `main` is behind guia-la's: press **Sync fork** on it and start over.
+Not tried on GitHub yet: that guia-la's checks start and its review bots answer on a pull request the App opened. GitHub may hold the checks of the first one until you press **Approve workflows to run** on it; the factory waits for them. If GitHub refuses a push because of a workflow file, the fork's `main` is behind guia-la's: press **Sync fork** on it and start over.
 
 ## Human checklist (one time)
 

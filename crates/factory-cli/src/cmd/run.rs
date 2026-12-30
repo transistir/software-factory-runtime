@@ -296,9 +296,14 @@ fn with_github(
             .first()
             .ok_or("the policy names no owner for the repository")?;
         let github = GitHub::from_env(owners)?;
+        let target = github.target(&l.profile.repo);
+        let fork = github.fork(&l.config.fork_url)?;
+        // An App that is not installed on one of them, or lacks a permission there, shows
+        // now and not after the build.
+        target.token()?;
+        fork.token()?;
         let (mut ledger, _) =
             Ledger::init_with_owner(&l.ledger, owner).map_err(|e| e.to_string())?;
-        let target = github.target(&l.profile.repo);
         let issues = adapters::github::Api::new(target.clone());
         let rest = effects::github::Api::new(target, github.login());
         let outside = Outside {
@@ -306,7 +311,7 @@ fn with_github(
             rest: &rest,
             model: Arc::new(Https::default()),
             model_credential: model_key(&l)?,
-            push_token: Some(github.fork(&l.config.fork_url)?),
+            push_token: Some(fork),
         };
         work(&mut ledger, &l, &outside)
     })())
