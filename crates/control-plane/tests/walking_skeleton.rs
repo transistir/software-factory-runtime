@@ -979,7 +979,7 @@ fn the_free_model_that_passed_smoke_builds_the_pull_request() {
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
     report["generated_unix"] = json!(now);
     report["catalogue_generated_unix"] = json!(now);
-    let path = _dir.path().join("report.json");
+    let path = _dir.0.path().join("report.json");
     std::fs::write(&path, report.to_string()).unwrap();
     cfg.free_models = Some(path);
 
