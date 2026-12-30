@@ -1,8 +1,7 @@
 //! `factory run`, `follow-up`, `work`, `smoke`, `confirm`, `merged` and `replay`: the walking skeleton from the
 //! command line. Credentials come from the environment and go only to the broker
 //! (`OPENROUTER_API_KEY`, or `OPENCODE_GO_API_KEY` for the strong builder) and the effects
-//! (`FACTORY_GITHUB_TOKEN` to read issues, open the PR and comment on it, `FACTORY_FORK_TOKEN` to push to
-//! the fork).
+//! (see [`GitHub`]).
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -11,6 +10,7 @@ use std::time::Duration;
 
 use broker::server::Https;
 use control_plane::{Config, Outside, WalkError};
+use github_app::{App, Credential};
 use ledger::{Actor, Ledger, NewEvent};
 use policy::profile::Profile;
 use policy::{Builder, Policy};
@@ -159,6 +159,106 @@ fn env(name: &str) -> Result<String, String> {
     std::env::var(name).map_err(|_| format!("{name} is not set"))
 }
 
+/// A setting that may be left out. An empty one counts as left out.
+fn given(name: &str) -> Option<String> {
+    env(name).ok().filter(|v| !v.is_empty())
+}
+
+/// What the factory uses GitHub with.
+enum GitHub {
+    /// Its own account: a GitHub App, `FACTORY_GITHUB_APP_ID` with the file
+    /// `FACTORY_GITHUB_APP_KEY_FILE`.
+    App(Arc<App>, String),
+    /// The owner's: `FACTORY_GITHUB_TOKEN` to read issues, open the PR and comment on it, and
+    /// `FACTORY_FORK_TOKEN` to push to the fork.
+    Tokens(String, String),
+}
+
+impl GitHub {
+    fn from_env(owners: &[String]) -> Result<Self, String> {
+        let app = (
+            given("FACTORY_GITHUB_APP_ID"),
+            given("FACTORY_GITHUB_APP_KEY_FILE"),
+        );
+        let (id, key) = match app {
+            (Some(id), Some(key)) => (id, key),
+            (None, None) => {
+                return Ok(Self::Tokens(
+                    env("FACTORY_GITHUB_TOKEN")?,
+                    env("FACTORY_FORK_TOKEN")?,
+                ));
+            }
+            _ => {
+                return Err(
+                    "set both FACTORY_GITHUB_APP_ID and FACTORY_GITHUB_APP_KEY_FILE, or neither"
+                        .into(),
+                );
+            }
+        };
+        for token in ["FACTORY_GITHUB_TOKEN", "FACTORY_FORK_TOKEN"] {
+            if given(token).is_some() {
+                return Err(format!(
+                    "the factory has its own GitHub account now; remove {token}"
+                ));
+            }
+        }
+        let app = App::open(&id, Path::new(&key))?;
+        let login = app.login()?;
+        no_owner(&login, owners)?;
+        Ok(Self::App(Arc::new(app), login))
+    }
+
+    /// For the target repository. An App's token cannot push there, and so cannot merge.
+    fn target(&self, repo: &str) -> Credential {
+        match self {
+            Self::App(app, _) => app.on(
+                repo,
+                json!({
+                    "actions": "read", "checks": "read", "contents": "read",
+                    "issues": "read", "pull_requests": "write", "statuses": "read",
+                }),
+            ),
+            Self::Tokens(target, _) => target.clone().into(),
+        }
+    }
+
+    /// For the fork.
+    fn fork(&self, url: &str) -> Result<Credential, String> {
+        Ok(match self {
+            Self::App(app, _) => app.on(on_github(url)?, json!({ "contents": "write" })),
+            Self::Tokens(_, fork) => fork.clone().into(),
+        })
+    }
+
+    fn login(&self) -> Option<String> {
+        match self {
+            Self::App(_, login) => Some(login.clone()),
+            Self::Tokens(..) => None,
+        }
+    }
+}
+
+/// An owner's label starts work and an owner's comment is an order, so the factory's own
+/// account must never be one.
+fn no_owner(login: &str, owners: &[String]) -> Result<(), String> {
+    match owners.iter().any(|o| o.eq_ignore_ascii_case(login)) {
+        true => Err(format!(
+            "{login} is the factory's own account; take it off the policy's owners"
+        )),
+        false => Ok(()),
+    }
+}
+
+/// `owner/name` of a repository's URL on GitHub.
+fn on_github(url: &str) -> Result<&str, String> {
+    url.strip_prefix("https://github.com/")
+        .map(|repo| repo.trim_end_matches('/').trim_end_matches(".git"))
+        .filter(|repo| repo.split('/').filter(|part| !part.is_empty()).count() == 2)
+        .ok_or(format!(
+            "{url} is not https://github.com/<owner>/<name>.git"
+        ))
+}
+
 /// The key of the chosen builder's provider, and of no other.
 fn model_key(l: &Loaded) -> Result<String, String> {
     let build = l
@@ -187,22 +287,26 @@ fn with_github(
 ) -> ExitCode {
     finish((|| {
         let l = load(path, builder.into())?;
-        let owner = l
+        let owners = l
             .policy
             .repos
             .get(&l.profile.repo)
-            .and_then(|r| r.owners.first())
+            .map_or(&[][..], |r| &r.owners);
+        let owner = owners
+            .first()
             .ok_or("the policy names no owner for the repository")?;
+        let github = GitHub::from_env(owners)?;
         let (mut ledger, _) =
             Ledger::init_with_owner(&l.ledger, owner).map_err(|e| e.to_string())?;
-        let issues = adapters::github::Api::new(env("FACTORY_GITHUB_TOKEN")?);
-        let rest = effects::github::Api::new(env("FACTORY_GITHUB_TOKEN")?);
+        let target = github.target(&l.profile.repo);
+        let issues = adapters::github::Api::new(target.clone());
+        let rest = effects::github::Api::new(target, github.login());
         let outside = Outside {
             issues: &issues,
             rest: &rest,
             model: Arc::new(Https::default()),
             model_credential: model_key(&l)?,
-            push_token: Some(env("FACTORY_FORK_TOKEN")?),
+            push_token: Some(github.fork(&l.config.fork_url)?),
         };
         work(&mut ledger, &l, &outside)
     })())
@@ -379,9 +483,16 @@ pub fn merged(path: &Path, issue: &str, pr: &str) -> ExitCode {
         let l = load(path, Builder::Default)?;
         let (mut ledger, _) = Ledger::init(&l.ledger).map_err(|e| e.to_string())?;
         // Reading a public pull request needs no token.
-        let rest = match env("FACTORY_GITHUB_TOKEN") {
-            Ok(token) => effects::github::Api::new(token),
-            Err(_) => effects::github::Api::public(),
+        let rest = match (
+            given("FACTORY_GITHUB_TOKEN"),
+            given("FACTORY_GITHUB_APP_ID"),
+        ) {
+            (None, None) => effects::github::Api::public(),
+            (Some(token), None) => effects::github::Api::new(token, None),
+            (_, Some(_)) => {
+                let github = GitHub::from_env(&[])?;
+                effects::github::Api::new(github.target(&l.profile.repo), github.login())
+            }
         };
         let done =
             control_plane::record_merge(&mut ledger, &l.policy, &rest, &l.profile.repo, issue, pr)
@@ -414,4 +525,34 @@ fn sandbox_disk(doc: &toml::Table) -> u64 {
         .and_then(Value::as_integer)
         .and_then(|g| u64::try_from(g).ok())
         .map_or(control_plane::DEFAULT_DISK, |g| g << 30)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_factorys_own_account_is_never_an_owner() {
+        let owners = ["luandro".to_owned(), "My-Factory[bot]".to_owned()];
+        assert!(no_owner("my-factory[bot]", &owners).is_err());
+        assert!(no_owner("my-factory[bot]", &owners[..1]).is_ok());
+    }
+
+    #[test]
+    fn the_fork_is_read_from_its_url() {
+        let fork = "factory-fork/guia-la";
+        for end in ["", ".git", "/"] {
+            assert_eq!(
+                on_github(&format!("https://github.com/{fork}{end}")),
+                Ok(fork)
+            );
+        }
+        for other in [
+            "/srv/fork.git",
+            "https://github.com/x",
+            "https://example.org/a/b",
+        ] {
+            assert!(on_github(other).is_err(), "{other}");
+        }
+    }
 }

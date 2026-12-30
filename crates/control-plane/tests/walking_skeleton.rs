@@ -194,7 +194,7 @@ impl Rest for GitHub {
         if path.ends_with("/pulls/12") {
             return Ok((
                 200,
-                json!({ "merged": true, "merged_by": { "login": "luandro" }, "merge_commit_sha": "m1", "merged_at": "2026-12-14T20:00:00Z" }),
+                json!({ "merged": true, "merged_by": { "login": "luandro", "type": "User" }, "merge_commit_sha": "m1", "merged_at": "2026-12-14T20:00:00Z" }),
             ));
         }
         Ok((200, Value::Array(self.prs.borrow().clone())))

@@ -362,6 +362,7 @@ name = "factory-adapters"
 version = "0.1.0"
 dependencies = [
  "factory-broker",
+ "factory-github-app",
  "factory-ledger",
  "factory-policy",
  "factory-runtime",
@@ -391,6 +392,7 @@ dependencies = [
  "factory-broker",
  "factory-control-plane",
  "factory-effects",
+ "factory-github-app",
  "factory-ledger",
  "factory-policy",
  "factory-runtime",
@@ -407,6 +409,7 @@ dependencies = [
  "factory-adapters",
  "factory-broker",
  "factory-effects",
+ "factory-github-app",
  "factory-ledger",
  "factory-policy",
  "factory-runtime",
@@ -425,9 +428,22 @@ dependencies = [
 name = "factory-effects"
 version = "0.1.0"
 dependencies = [
+ "factory-github-app",
  "factory-ledger",
  "factory-policy",
  "factory-runtime",
+ "serde_json",
+ "tempfile",
+ "ureq",
+]
+
+[[package]]
+name = "factory-github-app"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "rustls-pki-types",
  "serde_json",
  "tempfile",
  "ureq",
