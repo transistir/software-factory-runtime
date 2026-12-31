@@ -534,6 +534,7 @@ fn lg3_stale_worker_write_after_its_fence_changed_is_refused() {
         kinds(&ledger),
         [
             "ledger.migrated",
+            "ledger.migrated",
             "task.fence_changed",
             "attempt.observation",
             "task.fence_changed",
@@ -674,7 +675,7 @@ fn lg5_model_output_with_a_token_like_string_is_never_stored() {
 
     // Nothing reached the ledger: no event, no sequence ...
     assert_eq!(ledger.last_sequence().unwrap(), before);
-    assert_eq!(kinds(&ledger), ["ledger.migrated"]);
+    assert_eq!(kinds(&ledger), ["ledger.migrated", "ledger.migrated"]);
     // ... and not one byte of any database file, the write-ahead log included.
     drop(ledger);
     let mut files: Vec<PathBuf> = fs::read_dir(dir.path())
@@ -824,7 +825,10 @@ fn lg6_newer_schema_is_refused_and_nothing_is_written() {
         .unwrap();
     drop(compatible);
     let ledger = open(&db).unwrap();
-    assert_eq!(kinds(&ledger), ["ledger.migrated", "before.upgrade"]);
+    assert_eq!(
+        kinds(&ledger),
+        ["ledger.migrated", "ledger.migrated", "before.upgrade"]
+    );
 }
 
 // ------------------------------------------------------------------- LG7
@@ -1069,6 +1073,7 @@ fn lg8_push_not_found_is_reconciled_and_resent_once_the_owner_approves() {
     assert_eq!(
         kinds(&ledger),
         [
+            "ledger.migrated",
             "ledger.migrated",
             "intent.created",
             "intent.authorized",
@@ -3010,8 +3015,11 @@ fn crash_mid_transaction_stores_nothing_and_wastes_no_sequence() {
     );
 
     let mut ledger = open(&db).unwrap();
-    assert_eq!(kinds(&ledger), ["ledger.migrated", "before.crash"]);
-    assert_eq!(ledger.last_sequence().unwrap(), 2);
+    assert_eq!(
+        kinds(&ledger),
+        ["ledger.migrated", "ledger.migrated", "before.crash"]
+    );
+    assert_eq!(ledger.last_sequence().unwrap(), 3);
 
     let stored = ledger
         .append(vec![event("after.restart.1"), event("after.restart.2")])
@@ -3020,10 +3028,10 @@ fn crash_mid_transaction_stores_nothing_and_wastes_no_sequence() {
         let AppendOutcome::Stored(event) = outcome else {
             panic!("stored");
         };
-        assert_eq!(event.sequence, 3);
+        assert_eq!(event.sequence, 4);
         assert_eq!(event.ordinal, ordinal as u32);
     }
-    assert_eq!(ledger.last_sequence().unwrap(), 3);
+    assert_eq!(ledger.last_sequence().unwrap(), 4);
 }
 
 /// Without a crash: a transaction that fails keeps nothing, and one that stores only
@@ -3043,7 +3051,7 @@ fn a_transaction_that_fails_keeps_nothing_and_no_sequence() {
         .unwrap_err();
     assert_eq!(error.code(), "INVALID_INPUT");
     assert_eq!(ledger.last_sequence().unwrap(), before);
-    assert_eq!(kinds(&ledger), ["ledger.migrated"]);
+    assert_eq!(kinds(&ledger), ["ledger.migrated", "ledger.migrated"]);
     assert!(ledger.intents().unwrap().is_empty());
 
     // The same event delivered twice, in one transaction and again later.
@@ -3338,10 +3346,24 @@ fn one_writer_at_a_time_and_readers_never_block() {
 
     let mut reader = Ledger::open_readonly(&db).unwrap();
     ledger.append(vec![event("written.by.the.writer")]).unwrap();
-    assert_eq!(kinds(&reader), ["ledger.migrated", "written.by.the.writer"]);
+    assert_eq!(
+        kinds(&reader),
+        [
+            "ledger.migrated",
+            "ledger.migrated",
+            "written.by.the.writer"
+        ]
+    );
     let error = reader.append(vec![event("from.a.reader")]).unwrap_err();
     assert!(error.to_string().contains("readonly"), "{error}");
-    assert_eq!(kinds(&reader), ["ledger.migrated", "written.by.the.writer"]);
+    assert_eq!(
+        kinds(&reader),
+        [
+            "ledger.migrated",
+            "ledger.migrated",
+            "written.by.the.writer"
+        ]
+    );
 
     // The lock dies with its holder.
     drop(ledger);
@@ -3372,12 +3394,12 @@ fn every_event_carries_the_envelope_part_11_lists() {
             .iter()
             .map(|event| event.sequence)
             .collect::<Vec<_>>(),
-        [1, 2, 2, 2, 3],
+        [1, 2, 3, 3, 3, 4],
         "one sequence per committed transaction"
     );
     assert_eq!(
         events.iter().map(|event| event.ordinal).collect::<Vec<_>>(),
-        [0, 0, 1, 2, 0],
+        [0, 0, 0, 1, 2, 0],
         "the place inside the transaction"
     );
     let mut ids = std::collections::HashSet::new();
@@ -3398,7 +3420,7 @@ fn every_event_carries_the_envelope_part_11_lists() {
             "{at}"
         );
     }
-    let tagged = &events[3];
+    let tagged = &events[4];
     assert_eq!(
         (tagged.issue.as_deref(), tagged.task.as_deref()),
         (Some("42"), Some("task-7"))
@@ -3408,15 +3430,15 @@ fn every_event_carries_the_envelope_part_11_lists() {
     // Lookups.
     assert_eq!(
         ledger.events(EventFilter::kind("two")).unwrap(),
-        [events[2].clone()]
+        [events[3].clone()]
     );
     assert_eq!(
         ledger.events(EventFilter::issue("42")).unwrap(),
         std::slice::from_ref(tagged)
     );
     assert_eq!(
-        ledger.event(events[4].event_id).unwrap(),
-        Some(events[4].clone())
+        ledger.event(events[5].event_id).unwrap(),
+        Some(events[5].clone())
     );
     assert_eq!(ledger.schema_version().unwrap(), SCHEMA_VERSION);
 }

@@ -256,6 +256,11 @@ mod tests {
             roles_dir: dir.into(),
             free_models: None,
             builder: policy::Builder::Default,
+            offer: Some(ledger::Amount {
+                cpu_milli: 64_000,
+                memory: 256 << 30,
+                disk: 1024 << 30,
+            }),
         };
         let profile =
             Profile::parse(include_str!("../../../targets/guia-la/profile.toml")).unwrap();
