@@ -21,7 +21,7 @@ use runtime::permit::{self, Live, Proposal};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
-use verifier::runner::Plan;
+use verifier::runner::{Plan, Report, TestStatus, comparable};
 use verifier::{gate, proof, run as vrun};
 
 use crate::base_report;
@@ -370,8 +370,9 @@ fn readable_modules(command: &str) -> String {
 const CANDIDATE_BYTES: u64 = 50 << 20;
 
 /// How many trees the verifier makes, each about as large as the checkout
-/// with its dependencies: the base, the candidate and the proof.
-const VERIFIER_TREES: u64 = 3;
+/// with its dependencies: the base, the candidate, the candidate for its new tests alone,
+/// and the proof.
+const VERIFIER_TREES: u64 = 4;
 
 /// The bytes the files under `dir` take up on disk.
 fn disk_used(dir: &Path) -> Result<u64, WalkError> {
@@ -1127,6 +1128,16 @@ fn proof_files(test_files: &[String], repro: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Whether every new test passes when only the new tests' files run on the candidate.
+fn pass_alone(plan: &Plan, alone: Option<&Report>, repro: &[String]) -> bool {
+    alone.is_some_and(|report| {
+        comparable(plan, report).is_ok()
+            && repro
+                .iter()
+                .all(|id| report.tests.get(id) == Some(&TestStatus::Passed))
+    })
+}
+
 /// Runs one of the verifier's suites, and records when it started and ended: how long each
 /// takes is part of the run's evidence.
 fn timed<T>(
@@ -1805,24 +1816,56 @@ pub(crate) fn build_and_verify(
                 .collect()
         })
         .unwrap_or_default();
-    // The proof reads only the new tests from its run, so only their files are run.
+    // The proof reads only the new tests from its run, so their files are enough, if they
+    // need no other test file. A test that reads what another file's tests write would fail
+    // alone on the base whatever the change does, and look like a proof. So the same files
+    // first run alone on a fresh copy of the candidate, and unless every new test passes
+    // there too, the proof runs the whole suite, as the candidate did.
     let files = proof_files(&test_files, &repro);
+    let only = |tree: &Path, name: &str| {
+        vrun::run_files(
+            &plan,
+            &files,
+            tree,
+            &format!("{run}-{name}"),
+            &cfg.image,
+            cfg.verify_timeout,
+            cfg.require_rootless,
+            cfg.disk,
+        )
+    };
     let on_proof = if files.is_empty() {
         // No new test, so no proof whatever a run would say: the base's report stands in.
         on_base.clone()
     } else {
-        timed(ledger, &issue_key, &run, "proof", || {
-            vrun::run_files(
-                &plan,
-                &files,
-                &proof_tree,
-                &format!("{run}-verify-proof"),
-                &cfg.image,
-                cfg.verify_timeout,
-                cfg.require_rootless,
-                cfg.disk,
-            )
+        let alone_tree = run_dir.join("v-alone");
+        std::fs::create_dir_all(&alone_tree).map_err(step("verifier tree"))?;
+        tree(&git_dir, &alone_tree, &candidate)?;
+        let furnished = furnish(
+            cfg,
+            &git_dir,
+            &deps,
+            &alone_tree,
+            &candidate,
+            &format!("{run}-alone"),
+            profile.commands.get("prepare"),
+        )?;
+        if let Err(why) = furnished {
+            return Ok(Err(Walked::Rejected(why.in_tree("candidate"))));
+        }
+        let on_alone = timed(ledger, &issue_key, &run, "alone", || {
+            only(&alone_tree, "verify-alone")
         })?
+        .map_err(step("verify the new tests alone"))?;
+        if pass_alone(&plan, on_alone.as_ref(), &repro) {
+            timed(ledger, &issue_key, &run, "proof", || {
+                only(&proof_tree, "verify-proof")
+            })?
+        } else {
+            timed(ledger, &issue_key, &run, "proof (whole suite)", || {
+                go(&proof_tree, "verify-proof")
+            })?
+        }
         .map_err(step("verify proof"))?
     };
     let gate = gate::gate(&plan, on_base.as_ref(), on_cand.as_ref());
@@ -2244,6 +2287,42 @@ mod tests {
         assert!(proof_files(&changed, &[]).is_empty());
     }
 
+    /// A new test that needs another test file fails alone on any commit, so its failure
+    /// alone on the base would prove nothing: the proof then runs the whole suite.
+    #[test]
+    fn new_tests_that_fail_alone_get_the_whole_suite_as_proof() {
+        let plan = Plan {
+            command: "pnpm vitest run".into(),
+            toolchain_files: vec![],
+            toolchain: "t1".into(),
+        };
+        let report = |status: TestStatus| Report {
+            command: plan.command.clone(),
+            runner: verifier::runner::RUNNER,
+            parser: verifier::runner::PARSER,
+            toolchain: plan.toolchain.clone(),
+            exit_code: i32::from(status != TestStatus::Passed),
+            tests: BTreeMap::from([
+                ("a.test.ts::old".into(), TestStatus::Passed),
+                ("a.test.ts::new".into(), status),
+            ]),
+            file_errors: BTreeMap::new(),
+        };
+        let repro = ["a.test.ts::new".to_owned()];
+        let alone = |r: Option<&Report>| pass_alone(&plan, r, &repro);
+        assert!(alone(Some(&report(TestStatus::Passed))));
+        let failed = report(TestStatus::Failed("no such file".into()));
+        assert!(!alone(Some(&failed)));
+        assert!(!alone(Some(&report(TestStatus::Skipped))));
+        assert!(!alone(None), "no readable report");
+        let missing = ["a.test.ts::other".to_owned()];
+        let passed = report(TestStatus::Passed);
+        assert!(
+            !pass_alone(&plan, Some(&passed), &missing),
+            "it did not run"
+        );
+    }
+
     /// A verifier tree is the commit's files plus the dependencies kept from the base.
     /// Nothing the worker did to the checkout, its node_modules included, reaches it.
     #[test]
@@ -2503,12 +2582,12 @@ mod tests {
         assert_eq!(size_of(dir.path(), &changed), CANDIDATE_BYTES + 1);
     }
 
-    /// The last verifier run starts with all three trees on disk and still needs its own
+    /// The last verifier run starts with all four trees on disk and still needs its own
     /// allowance, the host's reserve and the room set aside for the clean-up.
     #[test]
     fn a_build_starts_only_with_room_for_the_verifier() {
         let (allowance, tree) = (8 << 30, 2 << 30);
-        let needed = allowance + (2 << 30) + (256 << 20) + 3 * tree + tree / 2;
+        let needed = allowance + (2 << 30) + (256 << 20) + 4 * tree + tree / 2;
         assert_eq!(no_room(needed, allowance, tree, VERIFIER_TREES), None);
         let why = no_room(needed - 1, allowance, tree, VERIFIER_TREES).unwrap();
         assert!(why.contains(&needed.to_string()), "{why}");

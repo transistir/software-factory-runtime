@@ -557,7 +557,7 @@ pub fn tidy_args(run: &str, image: &str, run_dir: &std::path::Path) -> Vec<Strin
         "/bin/sh",
         image,
         "-c",
-        "cd /run-dir && rm -rf deps v-base v-cand v-proof v-*.factory v-*.git v-*.index .*.room \
+        "cd /run-dir && rm -rf deps v-base v-cand v-alone v-proof v-*.factory v-*.git v-*.index .*.room \
          && if [ -d checkout ]; then find checkout -name node_modules -prune -exec rm -rf {} +; fi",
     ]
     .iter()

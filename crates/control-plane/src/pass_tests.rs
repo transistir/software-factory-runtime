@@ -2637,7 +2637,8 @@ fn an_update_that_cannot_be_fetched_is_asked_about_and_read_later() {
     let mut w = world();
     let up = w.upstream();
     w.updated(&up);
-    let url = std::mem::take(&mut w.cfg.target_url);
+    let nowhere = w._dir.path().join("nowhere").display().to_string();
+    let url = std::mem::replace(&mut w.cfg.target_url, nowhere);
     assert!(matches!(w.pass(), Followed::AskedOwner(_)));
     let said = w.github.said();
     assert!(said[0].contains("which the factory did not push."));
