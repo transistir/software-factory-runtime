@@ -3,10 +3,12 @@
 use ledger::fake::FakeDestination;
 use ledger::{Actor, Bindings, EventFilter, IntentKind, IntentState, Ledger, NewEvent, SendReport};
 use policy::Policy;
+use policy::profile::Profile;
 use runtime::permit::{self, Denied, Live, Proposal};
 use serde_json::json;
 
 const POLICY: &str = include_str!("../../../policy/factory.toml");
+const PROFILE: &str = include_str!("../../../targets/guia-la/profile.toml");
 
 fn commit(n: u8) -> String {
     format!("{n:040x}")
@@ -146,6 +148,77 @@ fn ex5_protected_change_held_until_grant_then_fork_only() {
         ..proposal(IntentKind::PrCreate, &edits, "grant-1")
     };
     let used = permit::issue(&mut ledger, &policy, &again, &live()).unwrap_err();
+    assert!(
+        used.to_string().contains("held until"),
+        "single-use grant: {used}"
+    );
+}
+
+/// EX13: a candidate edits `vercel.json`, the configuration of a preview service the
+/// profile lists. It follows the same protected-change flow as EX5: held until a grant,
+/// a merge is fork-only, and the grant opens the fork push once.
+#[test]
+fn ex13_listed_preview_service_config_held_until_grant_then_fork_only() {
+    // The profile lists Vercel as a connected preview service with vercel.json config.
+    let profile = Profile::parse(&format!(
+        "{PROFILE}\n[[systems]]\nname = \"vercel\"\nruns_on = [\"push\", \"pull_request\"]\n\
+         config = [\"vercel.json\"]\n"
+    ))
+    .unwrap();
+    assert!(
+        profile
+            .systems
+            .iter()
+            .any(|s| s.name == "vercel" && s.config.iter().any(|c| c == "vercel.json")),
+        "the preview service and its config are listed"
+    );
+
+    // The policy protects that config file, as EX15 requires of every listed system.
+    let policy = Policy::parse(&POLICY.replace(
+        "\"apps/app/eas.json\",",
+        "\"apps/app/eas.json\", \"vercel.json\",",
+    ))
+    .unwrap();
+    let edits = ["vercel.json"];
+    let changed = vec!["vercel.json".to_owned()];
+    assert_eq!(
+        policy.protected_hits("luandro/guia-la", &changed),
+        ["vercel.json"]
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ledger, _) = Ledger::init(&dir.path().join("ledger.db")).unwrap();
+
+    let push = proposal(IntentKind::CandidatePush, &edits, "grant-vercel");
+    let denied = permit::issue(&mut ledger, &policy, &push, &live()).unwrap_err();
+    assert!(
+        denied
+            .to_string()
+            .contains("held until a protected-change grant"),
+        "{denied}"
+    );
+
+    let mut grant = NewEvent::new(
+        permit::GRANT_RECORDED,
+        Actor::person("luandro"),
+        json!({ "grant": "grant-vercel", "scope": permit::PROTECTED_CHANGE, "candidate_commit": commit(1) }),
+    );
+    grant.policy_version = "1".into();
+    ledger.append(vec![grant]).unwrap();
+
+    // Even with the grant, a protected change is never merged through this gate.
+    let merge = proposal(IntentKind::Merge, &edits, "grant-vercel");
+    let refused = permit::issue(&mut ledger, &policy, &merge, &live()).unwrap_err();
+    assert!(refused.to_string().contains("fork only"), "{refused}");
+
+    permit::issue(&mut ledger, &policy, &push, &live()).expect("granted push to the fork");
+
+    // The grant is single-use: the PR create that follows the push is held again.
+    let pr = Proposal {
+        operation_id: "pr_create:vercel".into(),
+        ..proposal(IntentKind::PrCreate, &edits, "grant-vercel")
+    };
+    let used = permit::issue(&mut ledger, &policy, &pr, &live()).unwrap_err();
     assert!(
         used.to_string().contains("held until"),
         "single-use grant: {used}"

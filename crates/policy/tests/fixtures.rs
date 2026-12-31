@@ -1,10 +1,12 @@
 //! Part 12 fixtures for the walking skeleton: PO1 and PO2, plus the shipped
 //! `policy/factory.toml` and its one build rule.
 
+use ledger::{Actor, DecisionContext, Ledger, Verdict};
 use policy::{Automation, Builder, Policy, PolicyError, PolicyStore};
 use serde_json::json;
 
 const SHIPPED: &str = include_str!("../../../policy/factory.toml");
+const REPO: &str = "luandro/guia-la";
 
 fn with_version(text: &str, version: u32) -> String {
     let shipped = Policy::parse(text).unwrap().version;
@@ -81,6 +83,101 @@ fn po2_row_without_fixture_is_refused_and_old_version_stays() {
             "old version stays"
         );
     }
+}
+
+/// The merge answer the policy gives: an autopilot ceiling with the owner's grant
+/// merges without asking; a manual ceiling asks a person.
+fn merge_verdict(policy: &Policy, owner_granted: bool) -> Verdict {
+    let asks = policy.merge_asks_person(REPO, "maintenance", owner_granted);
+    Verdict {
+        rule_id: "PO4".to_owned(),
+        action: if asks {
+            "ask_person".to_owned()
+        } else {
+            "merge".to_owned()
+        },
+        reason: format!(
+            "maintenance ceiling is {:?}; owner grant = {owner_granted}",
+            policy.ceiling(REPO, "maintenance")
+        ),
+    }
+}
+
+/// PO4: a stricter version (maintenance becomes manual) offered mid-task is what the
+/// next merge decision uses, while the decision recorded under v1 still names v1.
+#[test]
+fn po4_next_merge_uses_v2_but_recorded_decision_keeps_v1() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ledger, _) = Ledger::init(&dir.path().join("ledger.db")).unwrap();
+    let mut store = PolicyStore::default();
+
+    // v1: the shipped maintenance ceiling is autopilot.
+    let v1 = with_version(SHIPPED, 1);
+    assert_eq!(store.offer(&v1), Ok(1));
+    let policy_v1 = store.current().unwrap();
+    assert_eq!(policy_v1.version_label(), "1");
+    assert!(!policy_v1.merge_asks_person(REPO, "maintenance", true));
+
+    let inputs_v1 = json!({
+        "decision": "maintenance_merge",
+        "repo": REPO,
+        "owner_granted": true,
+        "policy_version": "1",
+    });
+    let context_v1 = DecisionContext {
+        issue: Some("guia-la#1".to_owned()),
+        task: Some("task-po4".to_owned()),
+        actor: Actor::rule("PO4"),
+        policy_version: policy_v1.version_label(),
+    };
+    let recorded_v1 = ledger
+        .decide(&inputs_v1, |_| merge_verdict(&policy_v1, true), context_v1)
+        .unwrap();
+    assert_eq!(recorded_v1.action, "merge");
+    let event_v1 = ledger.event(recorded_v1.event_id).unwrap().unwrap();
+    assert_eq!(event_v1.policy_version, "1");
+
+    // v2: the merged policy sets maintenance to manual.
+    let v2 =
+        with_version(SHIPPED, 2).replace("maintenance = \"autopilot\"", "maintenance = \"manual\"");
+    assert_eq!(store.offer(&v2), Ok(2));
+    let policy_v2 = store.current().unwrap();
+    assert_eq!(policy_v2.version_label(), "2");
+    assert!(policy_v2.merge_asks_person(REPO, "maintenance", true));
+
+    // The next merge decision, on the same task, answers from v2.
+    let inputs_v2 = json!({
+        "decision": "maintenance_merge",
+        "repo": REPO,
+        "owner_granted": true,
+        "policy_version": "2",
+    });
+    let context_v2 = DecisionContext {
+        issue: Some("guia-la#1".to_owned()),
+        task: Some("task-po4".to_owned()),
+        actor: Actor::rule("PO4"),
+        policy_version: policy_v2.version_label(),
+    };
+    let recorded_v2 = ledger
+        .decide(&inputs_v2, |_| merge_verdict(&policy_v2, true), context_v2)
+        .unwrap();
+    assert_eq!(recorded_v2.action, "ask_person");
+    let event_v2 = ledger.event(recorded_v2.event_id).unwrap().unwrap();
+    assert_eq!(event_v2.policy_version, "2");
+    assert_ne!(recorded_v1.snapshot_hash, recorded_v2.snapshot_hash);
+
+    // History is not rewritten: the recorded v1 decision and its event still name v1.
+    let still_v1 = ledger.event(recorded_v1.event_id).unwrap().unwrap();
+    assert_eq!(still_v1.policy_version, "1");
+    assert_eq!(still_v1.payload["action"], json!("merge"));
+    assert_eq!(
+        ledger
+            .decision(&recorded_v1.snapshot_hash)
+            .unwrap()
+            .unwrap()
+            .action,
+        "merge"
+    );
 }
 
 /// The strong builder is a second entry beside the default one, never in its place, and a
