@@ -62,6 +62,8 @@ pub fn turn(
     }
     end_dead_walks(ledger, policy, profile, cfg)?;
     let followed = follow_up(ledger, policy, profile, cfg, out)?;
+    // While a walk runs, it looks at the pull requests between its steps.
+    let _watch = crate::pass::midwalk::watch();
     // An expired agreement holds new issues even when a base failure is on record.
     let next = build
         .check_retention()

@@ -1337,6 +1337,7 @@ pub(crate) fn build_and_verify(
             ))));
         }
     }
+    crate::pass::midwalk::look(ledger, job);
     let free = sandbox::free_disk(&run_dir).map_err(step("free disk"))?;
     if let Some(why) = no_room(free, cfg.disk, tree_bytes, VERIFIER_TREES - 1) {
         return Ok(Err(Walked::Unavailable(why)));
@@ -1428,6 +1429,7 @@ pub(crate) fn build_and_verify(
         return Err(expired.into());
     }
     let outcome = ran?;
+    crate::pass::midwalk::look(ledger, job);
     // The provider's answers say whose failure it is, never the worker's own words.
     if !matches!(outcome, Outcome::Finished { .. }) && metered.usage().outage() {
         return Ok(Err(Walked::Unavailable(format!(
@@ -1606,6 +1608,7 @@ pub(crate) fn build_and_verify(
         }
     }
     let on_cand = go(&cand_tree, "verify-candidate").map_err(step("verify candidate"))?;
+    crate::pass::midwalk::look(ledger, job);
     let on_proof = go(&proof_tree, "verify-proof").map_err(step("verify proof"))?;
     let repro: Vec<String> = on_cand
         .as_ref()

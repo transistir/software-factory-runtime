@@ -12,6 +12,9 @@ use runtime::eligibility;
 use super::*;
 use crate::walk::Reason;
 
+#[path = "midwalk_tests.rs"]
+mod midwalk_walk;
+
 const REPO: &str = "luandro/guia-la";
 const ISSUE: &str = "github:luandro/guia-la#7";
 
