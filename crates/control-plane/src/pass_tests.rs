@@ -39,6 +39,8 @@ struct GitHub {
     lines: RefCell<Vec<Value>>,
     reviews: RefCell<Vec<Value>>,
     threads: RefCell<Vec<Value>>,
+    /// The commits whose check runs were read.
+    checked: RefCell<Vec<String>>,
     /// The next post lands, and its answer is lost.
     lose: RefCell<bool>,
     /// The next post is lost before GitHub records it.
@@ -121,6 +123,8 @@ impl adapters::github::Get for GitHub {
             }]),
             p if p.ends_with("/status") => json!({ "statuses": [] }),
             p if p.ends_with("/check-runs") => {
+                let commit = p.split('/').nth(2).unwrap_or_default();
+                self.checked.borrow_mut().push(commit.into());
                 let runs = match p.contains(&self.first) {
                     true => &self.base,
                     false => &self.head,
@@ -322,6 +326,7 @@ fn world() -> World {
         lines: vec![].into(),
         reviews: vec![].into(),
         threads: vec![].into(),
+        checked: vec![].into(),
         lose: false.into(),
         drop_post: false.into(),
         refuse: None.into(),
@@ -2418,4 +2423,295 @@ fn an_expired_builder_skips_the_base_suite() {
     assert!(matches!(error, WalkError::RetentionExpired(_)), "{error}");
     assert!(!run_dir.exists());
     assert!(crate::walk::failed_before_the_build(&w.ledger, "issue-7-2", &error).unwrap());
+}
+
+/// The target as GitHub serves it: main, and the head of the pull request.
+struct Upstream {
+    dir: std::path::PathBuf,
+}
+
+impl Upstream {
+    fn git(&self, args: &[&str]) -> String {
+        git(&self.dir, args).unwrap()
+    }
+
+    /// A commit on `from` that writes `text` to `name`.
+    fn commit(&self, from: &str, name: &str, text: &str) -> String {
+        self.git(&["checkout", "-q", "--detach", from]);
+        std::fs::write(self.dir.join(name), text).unwrap();
+        self.git(&["add", name]);
+        self.git(&["commit", "-qm", text]);
+        self.git(&["rev-parse", "HEAD"])
+    }
+
+    /// What "Update branch" makes: `head` with `main` merged into it.
+    fn merge(&self, head: &str, main: &str) -> String {
+        self.git(&["checkout", "-q", "--detach", head]);
+        self.git(&["merge", "-q", "--no-ff", "-m", "update", main]);
+        self.git(&["rev-parse", "HEAD"])
+    }
+}
+
+impl World {
+    fn upstream(&mut self) -> Upstream {
+        let dir = self._dir.path().join("upstream");
+        std::fs::create_dir_all(&dir).unwrap();
+        let up = Upstream { dir };
+        up.git(&["init", "-q", "-b", "main"]);
+        let own = self.cfg.run_dir.join("issue-7/git").display().to_string();
+        up.git(&["fetch", "-q", &own, "HEAD"]);
+        up.git(&["update-ref", "refs/heads/main", &self.base]);
+        self.cfg.target_url = up.dir.display().to_string();
+        up
+    }
+
+    /// Main is at `main` and the pull request shows `head`.
+    fn shows(&mut self, up: &Upstream, main: &str, head: &str) {
+        up.git(&["update-ref", "refs/heads/main", main]);
+        up.git(&["update-ref", "refs/pull/12/head", head]);
+        self.github
+            .tip
+            .replace((main.into(), "2026-12-24T13:00:00Z"));
+        self.github.pull.borrow_mut()["head"]["sha"] = json!(head);
+    }
+
+    /// Main moves, and somebody presses "Update branch".
+    fn updated(&mut self, up: &Upstream) -> (String, String) {
+        let main = up.commit(&self.base, "other.ts", "main moved");
+        let head = up.merge(&self.candidate, &main);
+        self.shows(up, &main, &head);
+        (main, head)
+    }
+}
+
+#[test]
+fn an_updated_branch_with_nothing_else_changed_can_be_ready() {
+    let mut w = world();
+    let up = w.upstream();
+    assert_eq!(w.pass(), Followed::Ready);
+    let main = up.commit(&w.base, "other.ts", "main moved");
+    w.shows(&up, &main, &w.candidate.clone());
+    assert!(matches!(w.pass(), Followed::AskedOwner(_)));
+    let head = up.merge(&w.candidate, &main);
+    w.shows(&up, &main, &head);
+    // It was only just updated: its checks and the reviews may still come.
+    assert!(matches!(w.pass_after(5).unwrap(), Followed::Waiting(_)));
+    w.github.runs.replace(vec![]);
+    w.github.checked.borrow_mut().clear();
+    assert_eq!(w.pass(), Followed::Ready);
+    assert_eq!(w.pass(), Followed::Ready);
+    assert!(w.github.checked.borrow().contains(&head));
+    assert!(!w.github.checked.borrow().contains(&w.candidate));
+    let said = w.github.said();
+    assert_eq!(said.len(), 3, "{said:?}");
+    for part in [
+        "Recommendation: merge it.",
+        &format!("was updated with `main`, and is now at `{head}`"),
+        "The merge changed nothing else",
+        "did not run its own verification on the merged result",
+        &format!("whole test suite on `{}`, before the update", w.candidate),
+    ] {
+        assert!(said[2].contains(part), "{part}: {}", said[2]);
+    }
+}
+
+#[test]
+fn several_updates_in_a_row_are_accepted() {
+    let mut w = world();
+    let up = w.upstream();
+    let (main, first) = w.updated(&up);
+    let again = up.commit(&main, "third.ts", "and again");
+    let head = up.merge(&first, &again);
+    w.shows(&up, &again, &head);
+    assert_eq!(w.pass(), Followed::Ready);
+    assert!(w.github.said()[0].contains(&head));
+}
+
+#[test]
+fn an_updated_branch_that_misses_the_newest_main_is_not_ready() {
+    let mut w = world();
+    let up = w.upstream();
+    let (main, head) = w.updated(&up);
+    let newer = up.commit(&main, "third.ts", "and again");
+    w.shows(&up, &newer, &head);
+    w.github.runs.replace(vec![]);
+    assert!(matches!(w.pass(), Followed::AskedOwner(_)));
+    let said = w.github.said();
+    assert!(said[0].contains("Update the branch first"), "{}", said[0]);
+    assert!(said[0].contains("was updated with"), "{}", said[0]);
+}
+
+/// Anything but the two commits merged as Git merges them is somebody else's push.
+#[test]
+fn a_head_that_is_more_than_an_update_is_refused() {
+    type Make = fn(&Upstream, &str, &str, &str) -> String;
+    let cases: [(&str, Make); 6] = [
+        ("a commit on top", |up, candidate, _, _| {
+            up.commit(candidate, "extra.ts", "extra")
+        }),
+        ("a change inside the merge", |up, candidate, _, main| {
+            up.merge(candidate, main);
+            std::fs::write(up.dir.join("extra.ts"), "extra").unwrap();
+            up.git(&["add", "extra.ts"]);
+            up.git(&["commit", "-q", "--amend", "--no-edit"]);
+            up.git(&["rev-parse", "HEAD"])
+        }),
+        ("a branch that is not main", |up, candidate, base, _| {
+            let side = up.commit(base, "side.ts", "side");
+            up.merge(candidate, &side)
+        }),
+        (
+            "the parents the other way round",
+            |up, candidate, _, main| up.merge(main, candidate),
+        ),
+        ("three parents", |up, candidate, base, main| {
+            let side = up.commit(base, "side.ts", "side");
+            let tree = up.merge(candidate, main);
+            let tree = up.git(&["rev-parse", &format!("{tree}^{{tree}}")]);
+            up.git(&[
+                "commit-tree",
+                &tree,
+                "-p",
+                candidate,
+                "-p",
+                main,
+                "-p",
+                &side,
+                "-m",
+                "three",
+            ])
+        }),
+        ("a conflict solved by hand", |up, candidate, base, _| {
+            let main = up.commit(base, "hour.ts", "main says otherwise");
+            up.git(&["update-ref", "refs/heads/main", &main]);
+            let tree = up.git(&["rev-parse", &format!("{candidate}^{{tree}}")]);
+            up.git(&[
+                "commit-tree",
+                &tree,
+                "-p",
+                candidate,
+                "-p",
+                &main,
+                "-m",
+                "solved",
+            ])
+        }),
+    ];
+    for (name, make) in cases {
+        let mut w = world();
+        let up = w.upstream();
+        let main = up.commit(&w.base, "other.ts", "main moved");
+        up.git(&["update-ref", "refs/heads/main", &main]);
+        let head = make(&up, &w.candidate, &w.base, &main);
+        // The case with a conflict moves main itself.
+        let main = up.git(&["rev-parse", "refs/heads/main"]);
+        w.shows(&up, &main, &head);
+        assert!(matches!(w.pass(), Followed::AskedOwner(_)), "{name}");
+        assert_eq!(w.pass(), Followed::WaitsForOwner, "{name}");
+        let said = w.github.said();
+        assert_eq!(said.len(), 1, "{name}");
+        assert!(
+            said[0].contains("which the factory did not push."),
+            "{name}"
+        );
+    }
+}
+
+/// An update that could not be read is not taken on trust. Once it can be, the question
+/// asked about it no longer stands.
+#[test]
+fn an_update_that_cannot_be_fetched_is_asked_about_and_read_later() {
+    let mut w = world();
+    let up = w.upstream();
+    w.updated(&up);
+    let url = std::mem::take(&mut w.cfg.target_url);
+    assert!(matches!(w.pass(), Followed::AskedOwner(_)));
+    let said = w.github.said();
+    assert!(said[0].contains("which the factory did not push."));
+    assert!(said[0].contains("could not fetch"), "{}", said[0]);
+    w.cfg.target_url = url;
+    assert_eq!(w.pass(), Followed::Ready);
+    assert!(w.github.said()[1].contains("Recommendation: merge it."));
+}
+
+/// No round starts from a merge the factory did not verify. A finding on the candidate,
+/// which GitHub moves to the new head, is not lost over it.
+#[test]
+fn findings_on_an_updated_branch_go_to_the_owner() {
+    let mut w = world();
+    let up = w.upstream();
+    let (_, head) = w.updated(&up);
+    w.github.lines.borrow_mut().push(json!({
+        "id": 5, "updated_at": "2026-12-24T12:00:00Z", "body": "Noon is wrong.",
+        "path": "hour.ts", "line": 1, "commit_id": head, "in_reply_to_id": null,
+        "user": { "login": "new-reviewer", "id": 2, "type": "Bot" },
+        "author_association": "NONE",
+    }));
+    assert!(matches!(w.pass(), Followed::AskedOwner(_)));
+    assert_eq!(w.pass(), Followed::WaitsForOwner);
+    assert!(w.given.is_empty());
+    let said = w.github.said();
+    assert_eq!(said.len(), 1, "{said:?}");
+    for part in [
+        "starts no round on an updated branch",
+        "did not run its own verification",
+        "https://github.com/luandro/guia-la/pull/12#discussion_r5",
+    ] {
+        assert!(said[0].contains(part), "{part}: {}", said[0]);
+    }
+    assert!(!said[0].contains("Noon is wrong."));
+    // A new one is said again, and once it is all gone the card can follow.
+    w.github.comment("luandro", "OWNER", "Is noon right?");
+    assert!(matches!(w.pass(), Followed::AskedOwner(_)));
+    assert!(w.github.said()[1].contains("#issuecomment-"));
+    w.github.lines.borrow_mut().clear();
+    w.github.comments.borrow_mut().remove(1);
+    assert_eq!(w.pass(), Followed::Ready);
+}
+
+#[test]
+fn a_red_check_on_an_updated_branch_goes_to_the_owner() {
+    let mut w = world();
+    let up = w.upstream();
+    w.updated(&up);
+    *w.github.head.borrow_mut() = red_head();
+    assert!(matches!(w.pass(), Followed::AskedOwner(_)));
+    assert!(w.given.is_empty());
+    let said = w.github.said();
+    assert!(said[0].contains("`Workspace checks`"), "{}", said[0]);
+}
+
+/// What a review bot writes in the conversation starts no round, but the card names it.
+#[test]
+fn the_card_lists_the_conversation_comments_of_review_bots() {
+    let mut w = world();
+    w.github.comments.borrow_mut().push(json!({
+        "id": 77, "updated_at": "2026-12-24T12:00:00Z", "body": "Bug: noon is wrong.",
+        "user": { "login": "qodo-code-review[bot]", "id": 3, "type": "Bot" },
+        "author_association": "NONE",
+    }));
+    assert_eq!(w.pass(), Followed::Ready);
+    assert_eq!(w.pass(), Followed::Ready);
+    assert!(w.given.is_empty());
+    let said = w.github.said();
+    assert_eq!(said.len(), 1);
+    for part in [
+        "`qodo-code-review[bot]`",
+        "https://github.com/luandro/guia-la/pull/12#issuecomment-77",
+        "read the review bots' comments below",
+    ] {
+        assert!(said[0].contains(part), "{part}: {}", said[0]);
+    }
+    assert!(!said[0].contains("noon is wrong"));
+
+    // Where the policy hears no bots, none is approved.
+    let mut unheard = world();
+    unheard.policy.repos.get_mut(REPO).unwrap().review_bots = policy::ReviewBots::None;
+    unheard
+        .github
+        .comments
+        .borrow_mut()
+        .push(w.github.comments.borrow()[0].clone());
+    assert_eq!(unheard.pass(), Followed::Ready);
+    assert!(!unheard.github.said()[0].contains("qodo"));
 }

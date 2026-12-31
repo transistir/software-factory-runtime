@@ -16,6 +16,7 @@ pub mod selection;
 mod slots;
 pub mod smoke;
 pub mod source;
+mod update;
 pub mod usage;
 pub mod walk;
 pub mod work;
