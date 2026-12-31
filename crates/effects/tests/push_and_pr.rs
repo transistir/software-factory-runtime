@@ -240,6 +240,8 @@ fn pr_is_opened_with_the_rule_id_and_found_again() {
 struct Conversation {
     comments: RefCell<Vec<Value>>,
     lost: bool,
+    /// The factory's own account; without one it posts as the owner.
+    login: Option<&'static str>,
 }
 
 impl Conversation {
@@ -268,12 +270,50 @@ impl Rest for Conversation {
 
     fn post(&self, path: &str, body: &Value) -> Result<(u16, Value), String> {
         assert_eq!(path, "/repos/luandro/guia-la/issues/12/comments");
-        let comment = self.write("luandro", body["body"].as_str().unwrap());
+        let comment = self.write(
+            self.login.unwrap_or("luandro"),
+            body["body"].as_str().unwrap(),
+        );
         if self.lost {
             return Err("timed out".into());
         }
         Ok((201, comment))
     }
+
+    fn login(&self) -> Option<&str> {
+        self.login
+    }
+}
+
+/// With its own account the factory finds what it posted as itself, and still what it
+/// posted with the owner's token before. Another app that copies the marker is a stranger.
+#[test]
+fn a_comment_of_the_factorys_own_account_is_found_too() {
+    let mut w = world();
+    let intent = w.permit(IntentKind::Comment);
+    let marker = format!(
+        "<!-- factory {} {} -->",
+        intent.operation_id, intent.effect_id
+    );
+    let look = |by: &str| {
+        let api = Conversation {
+            login: Some("my-factory[bot]"),
+            ..Conversation::default()
+        };
+        api.write("other-app[bot]", &marker);
+        api.write(by, &marker);
+        PrComment {
+            rest: &api,
+            target: "luandro/guia-la".into(),
+            pr: 12,
+            authors: vec!["luandro".into()],
+            body: "Round 1".into(),
+        }
+        .check(&intent)
+    };
+    assert_eq!(look("my-factory[bot]"), Check::Found("101".into()));
+    assert_eq!(look("luandro"), Check::Found("101".into()));
+    assert_eq!(look("somebody"), Check::NotFound);
 }
 
 #[test]

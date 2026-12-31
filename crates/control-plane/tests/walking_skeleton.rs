@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use adapters::github::Get;
@@ -199,7 +199,7 @@ impl Rest for GitHub {
         if path.ends_with("/pulls/12") {
             return Ok((
                 200,
-                json!({ "merged": true, "merged_by": { "login": "luandro" }, "merge_commit_sha": "m1", "merged_at": "2026-12-14T20:00:00Z" }),
+                json!({ "merged": true, "merged_by": { "login": "luandro", "type": "User" }, "merge_commit_sha": "m1", "merged_at": "2026-12-14T20:00:00Z" }),
             ));
         }
         Ok((200, Value::Array(self.prs.borrow().clone())))
@@ -351,9 +351,14 @@ impl Upstream for Model {
     }
 }
 
+/// One test with containers at a time: a sandbox run's allowance counts what the whole
+/// disk loses, so a test beside it could use it up.
+static ALONE: Mutex<()> = Mutex::new(());
+
 /// Everything a walk needs, with a small Vitest project as the target.
 struct World {
-    _dir: tempfile::TempDir,
+    /// The test's files, and after them its turn.
+    _dir: (tempfile::TempDir, MutexGuard<'static, ()>),
     fork: std::path::PathBuf,
     ledger: Ledger,
     policy: Policy,
@@ -363,6 +368,8 @@ struct World {
 
 fn world() -> World {
     let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k}"));
+    // A test that failed leaves nothing behind that the next one uses.
+    let alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
     let dir = tempfile::tempdir().unwrap();
 
     // The target: a small Vitest project with a bug, node_modules committed for the test.
@@ -474,7 +481,7 @@ fn world() -> World {
         }),
     };
     World {
-        _dir: dir,
+        _dir: (dir, alone),
         fork,
         ledger,
         policy,
@@ -983,7 +990,7 @@ fn the_free_model_that_passed_smoke_builds_the_pull_request() {
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
     report["generated_unix"] = json!(now);
     report["catalogue_generated_unix"] = json!(now);
-    let path = _dir.path().join("report.json");
+    let path = _dir.0.path().join("report.json");
     std::fs::write(&path, report.to_string()).unwrap();
     cfg.free_models = Some(path);
 

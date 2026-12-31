@@ -9,6 +9,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+use github_app::Credential;
 use ledger::{Check, Destination, EffectIntent, Sent};
 
 pub struct ForkPush {
@@ -22,13 +23,13 @@ pub struct ForkPush {
     /// plain push would make a deleted branch again, or undo a reset. The candidate must be
     /// a child of it: with this, Git no longer refuses a push that drops commits.
     pub onto: Option<String>,
-    /// A short-lived token scoped to the fork, or `None` (a local URL in tests).
-    pub token: Option<String>,
+    /// What signs in to the fork and to nothing else, or `None` (a local URL in tests).
+    pub token: Option<Credential>,
 }
 
 impl ForkPush {
     /// `git` outside any repository; [`Self::send`] adds the one it pushes from.
-    fn git(&self, args: &[&str]) -> Command {
+    fn git(&self, args: &[&str]) -> Result<Command, String> {
         let mut cmd = Command::new("git");
         cmd.current_dir("/")
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -48,7 +49,7 @@ impl ForkPush {
             ])
             .args(args);
         if let Some(token) = &self.token {
-            let basic = base64(&format!("x-access-token:{token}"));
+            let basic = base64(&format!("x-access-token:{}", token.token()?));
             cmd.env("GIT_CONFIG_COUNT", "1")
                 .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraheader")
                 .env(
@@ -56,7 +57,7 @@ impl ForkPush {
                     format!("AUTHORIZATION: basic {basic}"),
                 );
         }
-        cmd
+        Ok(cmd)
     }
 
     fn remote_head(&self) -> Result<Option<String>, String> {
@@ -65,7 +66,7 @@ impl ForkPush {
                 "ls-remote",
                 &self.fork_url,
                 &format!("refs/heads/{}", self.branch),
-            ])
+            ])?
             .output()
             .map_err(|e| e.to_string())?;
         if !out.status.success() {
@@ -104,7 +105,13 @@ impl Destination for ForkPush {
         let mut args = vec![git_dir.as_str(), "push", "--porcelain"];
         args.extend(lease.as_deref());
         args.extend([self.fork_url.as_str(), refspec.as_str()]);
-        match self.git(&args).output() {
+        let mut push = match self.git(&args) {
+            Ok(push) => push,
+            Err(e) => {
+                return Sent::DefiniteFailure(format!("no token, so nothing was pushed: {e}"));
+            }
+        };
+        match push.output() {
             Ok(out) if out.status.success() => Sent::Applied {
                 destination_ref: Some(intent.bindings.candidate_commit.clone()),
             },
@@ -171,6 +178,7 @@ mod tests {
             token: None,
         }
         .git(&args)
+        .unwrap()
         .output()
         .unwrap();
         assert!(!out.status.success());

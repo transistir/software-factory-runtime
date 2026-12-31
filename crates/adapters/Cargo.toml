@@ -10,6 +10,7 @@ publish.workspace = true
 name = "adapters"
 
 [dependencies]
+factory-github-app = { path = "../github-app" }
 factory-runtime = { path = "../runtime" }
 factory-sandbox = { path = "../sandbox" }
 serde_json.workspace = true

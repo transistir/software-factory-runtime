@@ -4,6 +4,7 @@
 
 use std::time::Duration;
 
+use github_app::Credential;
 use ledger::{Check, Destination, EffectIntent, Sent};
 use serde_json::{Value, json};
 
@@ -12,6 +13,11 @@ pub trait Rest {
     /// Status and JSON body.
     fn get(&self, path: &str) -> Result<(u16, Value), String>;
     fn post(&self, path: &str, body: &Value) -> Result<(u16, Value), String>;
+    /// The login GitHub shows on what this writes, when that is the factory's own account
+    /// and not one of the owner's.
+    fn login(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// How long one call may take. A stalled connection would otherwise hold the ledger for ever.
@@ -19,38 +25,44 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct Api {
     agent: ureq::Agent,
-    token: Option<String>,
+    credential: Option<Credential>,
+    login: Option<String>,
 }
 
 impl Api {
-    pub fn new(token: impl Into<String>) -> Self {
-        Self::with(Some(token.into()))
+    /// `login` is the factory's own account, or `None` with a token of the owner's.
+    pub fn new(credential: impl Into<Credential>, login: Option<String>) -> Self {
+        Self::with(Some(credential.into()), login)
     }
 
     /// Without a token: it reads what is public, and GitHub refuses every write.
     pub fn public() -> Self {
-        Self::with(None)
+        Self::with(None, None)
     }
 
-    fn with(token: Option<String>) -> Self {
+    fn with(credential: Option<Credential>, login: Option<String>) -> Self {
         let config = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .timeout_global(Some(TIMEOUT))
             .build();
         Self {
             agent: config.into(),
-            token,
+            credential,
+            login,
         }
     }
 
-    fn headers<B>(&self, request: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
+    fn headers<B>(
+        &self,
+        request: ureq::RequestBuilder<B>,
+    ) -> Result<ureq::RequestBuilder<B>, String> {
         let request = request
             .header("accept", "application/vnd.github+json")
             .header("user-agent", "factory");
-        match &self.token {
-            Some(token) => request.header("authorization", format!("Bearer {token}")),
+        Ok(match &self.credential {
+            Some(c) => request.header("authorization", format!("Bearer {}", c.token()?)),
             None => request,
-        }
+        })
     }
 
     fn answer(
@@ -65,16 +77,20 @@ impl Api {
 impl Rest for Api {
     fn get(&self, path: &str) -> Result<(u16, Value), String> {
         Self::answer(
-            self.headers(self.agent.get(format!("https://api.github.com{path}")))
+            self.headers(self.agent.get(format!("https://api.github.com{path}")))?
                 .call(),
         )
     }
 
     fn post(&self, path: &str, body: &Value) -> Result<(u16, Value), String> {
         Self::answer(
-            self.headers(self.agent.post(format!("https://api.github.com{path}")))
+            self.headers(self.agent.post(format!("https://api.github.com{path}")))?
                 .send_json(body),
         )
+    }
+
+    fn login(&self) -> Option<&str> {
+        self.login.as_deref()
     }
 }
 
@@ -157,7 +173,8 @@ pub struct PrComment<'a> {
     /// `owner/name` of the target repository.
     pub target: String,
     pub pr: u64,
-    /// Who the factory's token may belong to: the repository's owners in the policy.
+    /// Who else the factory may have written as: the repository's owners in the policy, one
+    /// of whom may hold its token, now or before it had its own account ([`Rest::login`]).
     /// Anybody can copy the hidden line, so a comment by somebody else is not the factory's.
     pub authors: Vec<String>,
     pub body: String,
@@ -189,9 +206,9 @@ impl Destination for PrComment<'_> {
             };
             let own = comments.iter().find(|c| {
                 c["body"].as_str().is_some_and(|b| is_marked(b, intent))
-                    && c["user"]["login"]
-                        .as_str()
-                        .is_some_and(|login| self.authors.iter().any(|a| a == login))
+                    && c["user"]["login"].as_str().is_some_and(|login| {
+                        self.rest.login() == Some(login) || self.authors.iter().any(|a| a == login)
+                    })
             });
             if let Some(own) = own {
                 return match own["id"].as_u64() {

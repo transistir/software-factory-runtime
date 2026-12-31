@@ -1660,10 +1660,10 @@ impl One<'_> {
         // By their hidden line, not by the ids in the ledger: a comment that GitHub took
         // after it was given up as lost has no id there. An owner who copies the line into a
         // comment of their own is still heard.
-        let own: BTreeSet<u64> = ledger
-            .intents()?
+        let mut posted = ledger.intents()?;
+        posted.retain(|i| i.kind == IntentKind::Comment);
+        let own: BTreeSet<u64> = posted
             .iter()
-            .filter(|i| i.kind == IntentKind::Comment)
             .filter_map(|i| {
                 all.iter()
                     .filter(|c| c.place == Place::Conversation && is_marked(&c.body, i))
@@ -1692,6 +1692,9 @@ impl One<'_> {
                 .iter()
                 .filter(|c| c.is_bot && c.place == Place::Conversation)
                 .filter(|c| !c.body.trim().is_empty())
+                // The factory may post as an app of its own: a card that listed itself
+                // would differ from the last one on every pass, and be posted again.
+                .filter(|c| !posted.iter().any(|i| is_marked(&c.body, i)))
                 .map(|c| (c.login.clone(), c.id))
                 .collect(),
             ReviewBots::None => vec![],

@@ -51,6 +51,8 @@ struct GitHub {
     lose: RefCell<bool>,
     /// The next post is lost before GitHub records it.
     drop_post: RefCell<bool>,
+    /// The factory's own account; without one it posts as the owner.
+    app: Option<&'static str>,
     /// Posts are refused with this status.
     refuse: RefCell<Option<u16>>,
     first: String,
@@ -71,7 +73,7 @@ impl GitHub {
         let id = 500 + all.len();
         all.push(json!({
             "id": id, "updated_at": "2026-12-24T12:00:00Z", "body": body,
-            "user": { "login": login, "id": 1, "type": "User" },
+            "user": { "login": login, "id": 1, "type": if login.ends_with("[bot]") { "Bot" } else { "User" } },
             "author_association": association,
         }));
     }
@@ -182,11 +184,18 @@ impl Rest for GitHub {
         if self.drop_post.replace(false) {
             return Err("timed out".into());
         }
-        self.comment("luandro", "OWNER", body["body"].as_str().unwrap());
+        match self.app {
+            Some(app) => self.comment(app, "NONE", body["body"].as_str().unwrap()),
+            None => self.comment("luandro", "OWNER", body["body"].as_str().unwrap()),
+        }
         if self.lose.replace(false) {
             return Err("timed out".into());
         }
         Ok((201, self.comments.borrow().last().unwrap().clone()))
+    }
+
+    fn login(&self) -> Option<&str> {
+        self.app
     }
 }
 
@@ -330,6 +339,7 @@ fn world() -> World {
         head: vec![check("Fast gate", "success")].into(),
         base: vec![].into(),
         tip: (base.clone(), "2026-12-24T10:00:00Z").into(),
+        app: None,
         runs: vec!["2026-12-24T12:00:00Z", "2026-12-24T12:00:01Z"].into(),
         moves: None.into(),
         pushes: None.into(),
@@ -1050,6 +1060,48 @@ fn a_comment_with_a_lost_answer_is_not_posted_again() {
     assert_eq!(w.pass(), Followed::Ready);
     assert_eq!((w.given.len(), w.github.said().len()), (1, 2));
     assert!(w.github.said()[1].contains("findings answered above: 1."));
+}
+
+/// The factory gets its own account while a pull request is open: what it posted with the
+/// owner's token before is still its own, and so is what it posts now, lost answer or not.
+#[test]
+fn the_factorys_own_account_goes_on_where_the_owners_token_stopped() {
+    let mut w = world();
+    w.github.comment("luandro", "OWNER", "Is noon right?");
+    w.ends = vec![no_change("Yes.")];
+    assert_eq!(w.pass(), Followed::Answered);
+    w.github.app = Some("my-factory[bot]");
+    w.github.lose.replace(true);
+    assert!(w.pass_after(30).is_err());
+    for _ in 0..2 {
+        assert_eq!(w.pass(), Followed::Ready);
+    }
+    assert_eq!((w.given.len(), w.github.said().len()), (1, 2));
+    let by = |n: usize| w.github.comments.borrow()[n]["user"]["login"].clone();
+    assert_eq!((by(1), by(2)), (json!("luandro"), json!("my-factory[bot]")));
+}
+
+/// What an app merged was not merged by hand, and no person is named for it.
+#[test]
+fn a_merge_is_recorded_with_who_did_it() {
+    for (kind, by_hand, actor) in [
+        ("User", true, Actor::person("somebody")),
+        ("Bot", false, Actor::system("somebody")),
+    ] {
+        let mut w = world();
+        {
+            let mut pull = w.github.pull.borrow_mut();
+            pull["merged"] = json!(true);
+            pull["merged_by"] = json!({ "login": "somebody", "type": kind });
+        }
+        assert_eq!(w.pass(), Followed::Merged);
+        let merges = w.ledger.events(EventFilter::kind("merge.recorded"));
+        let merge = &merges.unwrap()[0];
+        assert_eq!(
+            (&merge.actor, &merge.payload["by_hand"]),
+            (&actor, &json!(by_hand))
+        );
+    }
 }
 
 #[test]
@@ -2201,7 +2253,7 @@ fn an_expired_builder_still_records_a_merge() {
     {
         let mut pull = w.github.pull.borrow_mut();
         pull["merged"] = json!(true);
-        pull["merged_by"] = json!({ "login": "luandro" });
+        pull["merged_by"] = json!({ "login": "luandro", "type": "User" });
         pull["merge_commit_sha"] = json!("m1");
         pull["merged_at"] = json!("2026-12-31T20:00:00Z");
     }

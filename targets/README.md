@@ -22,9 +22,9 @@ The target also needs a `[repos."<owner>/<name>"]` section and a build rule in
 2. Add the repository to `policy/factory.toml`.
 3. Check the image: `deploy/setup-host.sh <name>` builds it and runs `check.sh`.
 4. The one-time steps on GitHub are the same for every target: a fork in an
-   organisation you own with Actions off, a fine-grained token for the fork (Contents
-   read and write) and one for the target (Issues read, Pull requests read and write),
-   then the two `factory confirm` commands and an owner's label on one small issue.
+   organisation you own with Actions off, the factory's GitHub App installed on the fork
+   and on the target (or a fine-grained token for the fork, Contents read and write, and
+   one for the target, Issues read, Pull requests read and write), then the two `factory confirm` commands and an owner's label on one small issue.
    `docs/walking-skeleton-guia-la.md` walks through them for guia-la.
 
 ## Limits today
