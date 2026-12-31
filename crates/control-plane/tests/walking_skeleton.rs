@@ -687,6 +687,7 @@ fn labelled_issue_becomes_a_verified_pr_and_replays() {
         "deps",
         "v-base",
         "v-cand",
+        "v-alone",
         "v-proof",
         "checkout/node_modules",
     ] {

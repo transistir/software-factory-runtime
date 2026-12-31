@@ -72,8 +72,9 @@ fn of_repo(ledger: &Ledger, kind: &str, repo: &str) -> Result<Vec<Event>, Ledger
         .collect())
 }
 
-/// Runs every check, records `eligibility.checked`, and returns the failures. No
-/// failures means eligible.
+/// Runs every check and returns the failures. No failures means eligible. The result is
+/// recorded as `eligibility.checked` when it differs from the repository's last one: nothing
+/// reads that event as proof of a check, so whoever needs one calls this.
 pub fn check(
     ledger: &mut Ledger,
     policy: &Policy,
@@ -164,16 +165,19 @@ pub fn check(
         ));
     }
 
-    let mut event = NewEvent::new(
-        ELIGIBILITY_CHECKED,
-        Actor::system("eligibility"),
-        json!({
-            "repo": repo,
-            "eligible": failures.is_empty(),
-            "failures": failures.iter().map(|f| json!({ "check": f.check, "fix": f.fix })).collect::<Vec<_>>(),
-        }),
-    );
-    event.policy_version = policy.version_label();
-    ledger.append(vec![event])?;
+    let payload = json!({
+        "repo": repo,
+        "eligible": failures.is_empty(),
+        "failures": failures.iter().map(|f| json!({ "check": f.check, "fix": f.fix })).collect::<Vec<_>>(),
+    });
+    let version = policy.version_label();
+    let recorded = of_repo(ledger, ELIGIBILITY_CHECKED, repo)?
+        .last()
+        .is_some_and(|e| e.payload == payload && e.policy_version == version);
+    if !recorded {
+        let mut event = NewEvent::new(ELIGIBILITY_CHECKED, Actor::system("eligibility"), payload);
+        event.policy_version = version;
+        ledger.append(vec![event])?;
+    }
     Ok(failures)
 }

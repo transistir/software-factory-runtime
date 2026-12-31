@@ -7,6 +7,7 @@
 //! Every decision goes through `Ledger::decide` with [`rules`], so [`replay`] can
 //! re-run each one from its stored inputs and get the same rule id and action.
 
+mod base_report;
 pub mod follow_up;
 pub mod pass;
 pub mod provider;
@@ -16,6 +17,7 @@ pub mod selection;
 mod slots;
 pub mod smoke;
 pub mod source;
+mod update;
 pub mod usage;
 pub mod walk;
 pub mod work;

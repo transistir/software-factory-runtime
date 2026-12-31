@@ -12,7 +12,8 @@ use sandbox::{RunAs, SandboxError, Spec, WORKER_UID};
 
 use crate::runner::{self, DROP_IN, Plan, REPORT_IN, Report};
 
-const DROP: &str = include_str!("drop.cjs");
+/// The script each test worker loads first; see [`DROP_IN`].
+pub const DROP: &str = include_str!("drop.cjs");
 
 /// Runs the plan on `tree`. `Ok(None)` means the runner left no readable report.
 ///
@@ -23,6 +24,60 @@ const DROP: &str = include_str!("drop.cjs");
 /// the worker that reports their results, which is where the runner's trust ends.
 pub fn run_plan(
     plan: &Plan,
+    tree: &Path,
+    run: &str,
+    image: &str,
+    timeout: Duration,
+    require_rootless: bool,
+    disk: u64,
+) -> Result<Option<Report>, SandboxError> {
+    let line = plan.shell_line();
+    run_line(
+        plan,
+        line,
+        tree,
+        run,
+        image,
+        timeout,
+        require_rootless,
+        disk,
+    )
+}
+
+/// [`run_plan`] for the named test files only, for a tree whose other results nobody reads.
+/// The runner takes each name as a filter, so it may run more files than named, never
+/// none of them for the whole suite: an empty list is refused.
+#[allow(clippy::too_many_arguments)]
+pub fn run_files(
+    plan: &Plan,
+    files: &[String],
+    tree: &Path,
+    run: &str,
+    image: &str,
+    timeout: Duration,
+    require_rootless: bool,
+    disk: u64,
+) -> Result<Option<Report>, SandboxError> {
+    if files.is_empty() {
+        return Err(SandboxError::Runtime("no test file named".into()));
+    }
+    let line = plan.shell_line_for(files).map_err(SandboxError::Runtime)?;
+    run_line(
+        plan,
+        line,
+        tree,
+        run,
+        image,
+        timeout,
+        require_rootless,
+        disk,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_line(
+    plan: &Plan,
+    line: String,
     tree: &Path,
     run: &str,
     image: &str,
@@ -71,7 +126,7 @@ pub fn run_plan(
                 "'safe.directory'='*'".into(),
             ),
         ],
-        command: vec!["sh".into(), "-c".into(), plan.shell_line()],
+        command: vec!["sh".into(), "-c".into(), line],
         run_as: RunAs::RootThenWorker,
         memory: "4g".into(),
         cpus: "2".into(),

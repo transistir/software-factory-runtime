@@ -15,7 +15,7 @@ use ledger::{
     event_kind,
 };
 use policy::profile::Profile;
-use policy::{Policy, RetentionExpired};
+use policy::{Policy, RetentionExpired, ReviewBots};
 use runtime::follow_up::{Cause, Checks, Comment, Place, Red, explain, heard};
 use runtime::intake;
 use runtime::permit::{self, Proposal};
@@ -25,6 +25,7 @@ use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime, UtcOffset};
 
 use crate::follow_up::{Answer, Finding, Opened, Round, Verdict, bindings, not_open, round};
+use crate::update::{self, Refused};
 use crate::walk::{Config, Outside, WalkError, Walked, current_base, git, read_live, record_merge};
 
 /// What the card adds when people who are not owners commented.
@@ -46,9 +47,15 @@ const SETTLE: Duration = Duration::minutes(20);
 const PATIENCE: Duration = Duration::hours(3);
 /// How often a comment is posted that GitHub refused, for example because of its rate limit.
 const POSTS: usize = 3;
+/// That the head of a pull request was accepted as an update with the base branch.
+const UPDATED: &str = "follow_up.updated";
 /// What the factory decided about a pull request, and what it says there.
 const OUTCOME: &str = "follow_up.outcome";
 const OWNER_ASK: &str = "The factory stops here and leaves this to you. ";
+/// How the question about a head the factory did not push starts.
+const HOLDS: &str = "The branch holds ";
+/// The most conversation comments of review bots a card links.
+const BOT_COMMENTS: usize = 10;
 const RED_UNCHANGED: &str = "A check is red, and the builder changed nothing for it.";
 const ANSWERS_LOST: &str = "The factory was interrupted, and the answers to the findings are lost.";
 const MISSING_ANSWERS: &str =
@@ -56,6 +63,9 @@ const MISSING_ANSWERS: &str =
 const MISSING_FINDING_CHANGED: &str = "A finding whose answer was missing was edited or deleted. Please read the open findings yourself and decide what to do.";
 const BASE_WITHDRAWAL: &str =
     "The factory withdraws its merge recommendation because the base check failed.";
+
+#[path = "midwalk.rs"]
+pub(crate) mod midwalk;
 
 /// How a pull request stands after a pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +107,8 @@ struct Rounds {
 #[derive(Default)]
 struct Reviews {
     others: bool,
+    /// What approved review bots wrote in the conversation: who, and which comment.
+    bots: Vec<(String, u64)>,
     threads: Vec<ReviewThread>,
 }
 
@@ -119,6 +131,8 @@ struct Card<'a> {
     moved: String,
     /// Whether GitHub's checks have yet to run with the base branch as it is now.
     stale: bool,
+    /// The head, when the base branch was merged into the candidate since.
+    updated: Option<&'a str>,
 }
 
 /// What a round was given, kept in a file until its outcome is in the ledger.
@@ -186,6 +200,7 @@ fn pass(
             out,
             now,
             pr: &pr,
+            tell_only: false,
         };
         let followed = one.follow(ledger, run_round);
         all.push(Stands {
@@ -237,6 +252,8 @@ struct One<'a> {
     out: &'a Outside<'a>,
     now: OffsetDateTime,
     pr: &'a Pr,
+    /// Inside a walk: see [`midwalk`].
+    tell_only: bool,
 }
 
 impl One<'_> {
@@ -251,6 +268,10 @@ impl One<'_> {
             .map_err(|e| read("pull request", e))?;
         let used = self.rounds(ledger)?;
         let next = self.run(used.started + 1);
+        // Only a pass ends a round, and it looks no more at a pull request recorded as merged.
+        if self.tell_only && self.cfg.run_dir.join(&next).exists() {
+            return Ok(midwalk::left());
+        }
         if shown.merged || !shown.open {
             // No round follows that would end the one an earlier pass died in.
             crate::work::end_dead_run(self.cfg, &next)?;
@@ -297,12 +318,30 @@ impl One<'_> {
             .rfind(|i| i.operation_id.starts_with(&push) && i.state == IntentState::Done)
             .ok_or_else(|| WalkError::Step(format!("{} was never pushed", pr.branch)))?;
         let candidate = pushed.bindings.candidate_commit.as_str();
-        let age = self.now - self.pushed_at(ledger, pushed)?;
+        let mut age = self.now - self.pushed_at(ledger, pushed)?;
         if age < SETTLE {
             return Ok(Followed::Waiting("reviews may still come".into()));
         }
-        if shown.head != candidate {
-            return self.ask(ledger, candidate, &head_changed(candidate, &shown.head));
+        // What the pull request holds, and the commits that are accepted as updates of the
+        // candidate with the base branch, newest first.
+        let head = shown.head.as_str();
+        let mut updates = Vec::new();
+        if head != candidate {
+            match self.updates(ledger, candidate, head)? {
+                Ok(commits) => updates = commits,
+                Err(refused) => {
+                    let mut why = head_changed(candidate, head);
+                    if let Refused::Unread(unread) = refused {
+                        why = format!("{why} {unread}");
+                    }
+                    return self.ask(ledger, candidate, &why);
+                }
+            }
+            // Its checks and the reviews of it may still come.
+            age = self.now - self.updated_at(ledger, candidate, head)?;
+            if age < SETTLE {
+                return Ok(Followed::Waiting("the branch was just updated".into()));
+            }
         }
 
         let base = &pr.opened.bindings.base_commit;
@@ -310,8 +349,13 @@ impl One<'_> {
             adapters::pull::checks(self.out.issues, repo, commit).map_err(|e| read("checks", e))
         };
         let answers = self.delivered_answers(ledger)?;
-        let (comments, reviews, missing_gone) =
-            self.comments(ledger, candidate, &answers.delivered, &answers.missing)?;
+        let (comments, reviews, missing_gone) = self.comments(
+            ledger,
+            candidate,
+            &updates,
+            &answers.delivered,
+            &answers.missing,
+        )?;
         let seen = self.seen(ledger)?;
         let news = comments.iter().flat_map(keys).any(|k| !seen.contains(&k));
         if let Some(since) = answers.missing_since {
@@ -340,12 +384,7 @@ impl One<'_> {
             }
         }
         let changed = self.changed(ledger, base, candidate)?;
-        let red = match explain(
-            &self.profile.ci,
-            &changed,
-            &checks(candidate)?,
-            &checks(base)?,
-        ) {
+        let red = match explain(&self.profile.ci, &changed, &checks(head)?, &checks(base)?) {
             Checks::Done(red) => red,
             Checks::Waiting(names) if age < PATIENCE || self.runs_again(ledger, candidate)? => {
                 return Ok(Followed::Waiting(format!("checks: {}", names.join(", "))));
@@ -377,7 +416,13 @@ impl One<'_> {
                 &red,
                 &reviews,
                 (answers.delivered.len(), answers.later),
+                head,
             );
+        }
+        // A round would build on a merge the factory never verified, and its push would
+        // have to replace that merge.
+        if !updates.is_empty() {
+            return self.leave_updated(ledger, candidate, head, &comments, &ours, &reviews);
         }
         if used.counted >= ROUNDS || used.started - used.refused >= TRIES {
             let open = comments.len() + ours.len();
@@ -408,6 +453,9 @@ impl One<'_> {
             return Ok(
                 held.unwrap_or_else(|| Followed::Waiting("waiting to retry the base suite".into()))
             );
+        }
+        if self.tell_only {
+            return Ok(midwalk::left());
         }
         let mut findings: Vec<Finding> = ours.iter().map(|r| of_check(r)).collect();
         findings.extend(comments.iter().map(of_comment));
@@ -809,6 +857,7 @@ impl One<'_> {
 
     /// Nothing is left to do: the owner gets one card to decide on, and a new one only when
     /// it would say something else.
+    #[allow(clippy::too_many_arguments)]
     fn ready(
         &self,
         ledger: &mut Ledger,
@@ -817,14 +866,17 @@ impl One<'_> {
         red: &[Red],
         reviews: &Reviews,
         delivered: (usize, u64),
+        head: &str,
     ) -> Result<Followed, WalkError> {
         let now = self.merge_state()?;
         if !now.open {
             return Ok(Followed::Held("the pull request is no longer open".into()));
         }
-        if now.head != candidate {
-            return self.ask(ledger, candidate, &head_changed(candidate, &now.head));
+        // The next pass looks at what it holds then.
+        if now.head != head {
+            return Ok(Followed::Held("the branch changed just now".into()));
         }
+        let updated = (head != candidate).then_some(head);
         let branch = &self.profile.base_branch;
         if now.base_branch != *branch {
             let why = format!(
@@ -856,11 +908,20 @@ impl One<'_> {
                 ));
             }
         }
+        // A head that holds the newest commit of the base was checked together with it.
+        let holds_base = match updated {
+            Some(head) => {
+                let git_dir = self.holds(ledger, candidate)?.join("git");
+                update::is_ancestor(&git_dir, &now.base_tip, head) == Some(true)
+            }
+            None => false,
+        };
         let stale = !moved.is_empty()
+            && !holds_base
             && !adapters::pull::ci_saw_base(
                 self.out.issues,
                 &self.profile.repo,
-                candidate,
+                head,
                 branch,
                 &now.base_tip,
             )
@@ -872,6 +933,7 @@ impl One<'_> {
             delivered,
             moved,
             stale,
+            updated,
         };
         let card = self.card(ledger, candidate, card)?;
         if stale {
@@ -937,6 +999,7 @@ impl One<'_> {
             delivered: (answered, later),
             moved,
             stale,
+            updated,
         }: Card<'_>,
     ) -> Result<String, WalkError> {
         let item = self.item(ledger)?;
@@ -951,6 +1014,8 @@ impl One<'_> {
             red.iter().partition(|r| r.cause == Cause::HumanReview);
         let advice = if !manual.is_empty() {
             "look at the red checks below, then merge if they look right"
+        } else if red.is_empty() && !reviews.bots.is_empty() {
+            "read the review bots' comments below, then merge if they raise nothing"
         } else if red.is_empty() {
             "merge it"
         } else {
@@ -991,7 +1056,11 @@ impl One<'_> {
         if others {
             findings.push_str(OTHERS);
         }
-        let threads = self.open_threads(&reviews.threads);
+        let threads = format!(
+            "{}{}",
+            self.open_threads(&reviews.threads),
+            self.bot_comments(&reviews.bots)
+        );
         let (first, last) = match stale {
             true => (
                 format!(
@@ -1008,15 +1077,25 @@ impl One<'_> {
         let base = match (moved.is_empty(), stale) {
             (true, _) => String::new(),
             (false, true) => format!("\n- **Base:**{moved}"),
+            (false, false) if updated.is_some() => format!(
+                "\n- **Base:**{moved} GitHub's checks ran on the updated branch, and it can be merged without a conflict."
+            ),
             (false, false) => format!(
                 "\n- **Base:**{moved} GitHub's checks ran on this commit after that, and it can be merged without a conflict."
             ),
+        };
+        let (base, verified_on) = match updated {
+            Some(head) => (
+                format!("{base}\n- **Updated:** {}", self.update_note(head)),
+                format!(" on {}, before the update,", code(candidate)),
+            ),
+            None => (base, String::new()),
         };
         Ok(format!(
             "{first}\n\n\
              - **What it fixes:** #{}, {title}\n\
              - **Before and after:** the new tests pass with this change, and at least one of them fails without it: {}\n\
-             - **Evidence:** the factory's verifier ran the whole test suite and found nothing newly broken; {checks}{manual}{base}\n\
+             - **Evidence:** the factory's verifier ran the whole test suite{verified_on} and found nothing newly broken; {checks}{manual}{base}\n\
              - **Reviews:** {findings}{later}\n{threads}\n\
              - **What it touches:** {}\n\
              - **To undo it:** press Revert on this pull request after the merge.{last}",
@@ -1049,6 +1128,150 @@ impl One<'_> {
             ));
         }
         list
+    }
+
+    /// The conversation comments of review bots, as links: their text is not read.
+    fn bot_comments(&self, bots: &[(String, u64)]) -> String {
+        if bots.is_empty() {
+            return String::new();
+        }
+        let link = format!(
+            "https://github.com/{}/pull/{}",
+            self.profile.repo, self.pr.number
+        );
+        let mut list = String::from(
+            "\n- **Review bots also wrote in the conversation.** The factory does not act on that; please read it.",
+        );
+        let earlier = bots.len().saturating_sub(BOT_COMMENTS);
+        for (login, id) in &bots[earlier..] {
+            list.push_str(&format!(
+                "\n  - {}: [comment]({link}#issuecomment-{id})",
+                code(login)
+            ));
+        }
+        if earlier > 0 {
+            list.push_str(&format!("\n  - and {earlier} earlier"));
+        }
+        list
+    }
+
+    /// What the owner reads about a head that holds more than the candidate.
+    fn update_note(&self, head: &str) -> String {
+        format!(
+            "The branch was updated with {}, and is now at {}. The merge changed nothing else. The factory did not run its own verification on the merged result.",
+            code(&self.profile.base_branch),
+            code(head)
+        )
+    }
+
+    /// The commits from `head` back to `candidate`, when each only merged the base branch in.
+    fn updates(
+        &self,
+        ledger: &Ledger,
+        candidate: &str,
+        head: &str,
+    ) -> Result<Result<Vec<String>, Refused>, WalkError> {
+        let git_dir = self.holds(ledger, candidate)?.join("git");
+        Ok(update::accept(
+            &git_dir,
+            &self.cfg.target_url,
+            self.pr.number,
+            &self.profile.base_branch,
+            candidate,
+            head,
+        ))
+    }
+
+    /// When a pass first accepted `head`, which it records the first time. A question about
+    /// that head, asked before it could be read, no longer stands.
+    fn updated_at(
+        &self,
+        ledger: &mut Ledger,
+        candidate: &str,
+        head: &str,
+    ) -> Result<OffsetDateTime, WalkError> {
+        let question = format!("{OWNER_ASK}{HOLDS}");
+        if self.last(ledger, candidate)?.is_some_and(|e| {
+            e.payload["say"]["text"]
+                .as_str()
+                .is_some_and(|text| text.starts_with(&question))
+        }) {
+            self.record(ledger, "updated", candidate, (&[], &[], 0), None)?;
+        }
+        let filter = EventFilter {
+            kind: Some(UPDATED.into()),
+            issue: Some(self.pr.issue.clone()),
+            ..EventFilter::all()
+        };
+        let first = |ledger: &Ledger| -> Result<Option<Event>, WalkError> {
+            Ok(ledger
+                .events(filter.clone())?
+                .into_iter()
+                .find(|e| e.payload["pr"] == self.pr.number && e.payload["head"] == head))
+        };
+        let event = match first(ledger)? {
+            Some(event) => event,
+            None => {
+                let mut event = NewEvent::new(
+                    UPDATED,
+                    Actor::system("follow-up"),
+                    json!({
+                        "repo": self.profile.repo, "pr": self.pr.number,
+                        "candidate": candidate, "head": head,
+                    }),
+                );
+                event.issue = Some(self.pr.issue.clone());
+                event.policy_version = self.policy.version_label();
+                ledger.append(vec![event])?;
+                first(ledger)?.ok_or_else(|| WalkError::Step("the update is not stored".into()))?
+            }
+        };
+        OffsetDateTime::parse(&event.occurred_at, &Rfc3339)
+            .map_err(|e| WalkError::Step(format!("{}: {e}", event.occurred_at)))
+    }
+
+    /// Leaves what is open on an updated branch to the owner, and says it again only when it
+    /// changed.
+    fn leave_updated(
+        &self,
+        ledger: &mut Ledger,
+        candidate: &str,
+        head: &str,
+        comments: &[Comment],
+        red: &[&Red],
+        reviews: &Reviews,
+    ) -> Result<Followed, WalkError> {
+        let link = format!(
+            "https://github.com/{}/pull/{}",
+            self.profile.repo, self.pr.number
+        );
+        let why = "The factory starts no round on an updated branch.";
+        let mut say = format!("{OWNER_ASK}{why} {}\n\nStill open:", self.update_note(head));
+        for comment in comments {
+            let anchor = match comment.place {
+                Place::Line => "discussion_r",
+                Place::Review => "pullrequestreview-",
+                Place::Conversation => "issuecomment-",
+            };
+            say.push_str(&format!(
+                "\n- [Comment]({link}#{anchor}{}) by {}",
+                comment.id,
+                code(&comment.login)
+            ));
+        }
+        for red in red {
+            let steps: Vec<String> = red.steps.iter().map(|s| code(s)).collect();
+            say.push_str(&format!("\n- Red check {}", code(&red.check)));
+            if !steps.is_empty() {
+                say.push_str(&format!(", failed in {}", steps.join(", ")));
+            }
+        }
+        say.push_str(&self.bot_comments(&reviews.bots));
+        let (new, held) = self.tell(ledger, "updated_left", candidate, say, None)?;
+        Ok(held.unwrap_or(match new {
+            true => Followed::AskedOwner(why.into()),
+            false => Followed::WaitsForOwner,
+        }))
     }
 
     /// The candidate's new tests, as the verifier recorded them when it accepted it.
@@ -1299,9 +1522,15 @@ impl One<'_> {
         let Some(last) = self.last(ledger, candidate)? else {
             return Ok(false);
         };
-        if ["ready", "stale_base", "answered", "conflict"]
-            .iter()
-            .any(|end| last.payload["end"] == *end)
+        if [
+            "ready",
+            "stale_base",
+            "answered",
+            "conflict",
+            "updated_left",
+        ]
+        .iter()
+        .any(|end| last.payload["end"] == *end)
         {
             self.record(ledger, "waiting", candidate, (&[], &[], 0), None)?;
             return Ok(true);
@@ -1411,6 +1640,7 @@ impl One<'_> {
         &self,
         ledger: &Ledger,
         candidate: &str,
+        updates: &[String],
         answered: &BTreeSet<String>,
         missing: &BTreeSet<String>,
     ) -> Result<(Vec<Comment>, Reviews, bool), WalkError> {
@@ -1418,7 +1648,7 @@ impl One<'_> {
         let Some(rules) = self.policy.repos.get(repo) else {
             return Ok((vec![], Reviews::default(), false));
         };
-        let all = adapters::pull::comments(self.out.issues, repo, self.pr.number)
+        let mut all = adapters::pull::comments(self.out.issues, repo, self.pr.number)
             .map_err(|e| WalkError::Step(format!("comments: {e}")))?;
         let threads = adapters::pull::review_threads(self.out.issues, repo, self.pr.number)
             .map_err(|e| WalkError::Step(format!("review threads: {e}")))?;
@@ -1430,10 +1660,10 @@ impl One<'_> {
         // By their hidden line, not by the ids in the ledger: a comment that GitHub took
         // after it was given up as lost has no id there. An owner who copies the line into a
         // comment of their own is still heard.
-        let own: BTreeSet<u64> = ledger
-            .intents()?
+        let mut posted = ledger.intents()?;
+        posted.retain(|i| i.kind == IntentKind::Comment);
+        let own: BTreeSet<u64> = posted
             .iter()
-            .filter(|i| i.kind == IntentKind::Comment)
             .filter_map(|i| {
                 all.iter()
                     .filter(|c| c.place == Place::Conversation && is_marked(&c.body, i))
@@ -1442,6 +1672,13 @@ impl One<'_> {
                     .min()
             })
             .collect();
+        // GitHub moves a comment on a line to the newest commit that still holds the line. On
+        // an update that changed nothing of the candidate's, it is still about the candidate.
+        for comment in &mut all {
+            if comment.commit.as_ref().is_some_and(|c| updates.contains(c)) {
+                comment.commit = Some(candidate.to_owned());
+            }
+        }
         let mut heard = heard(rules, candidate, &all, &own, &BTreeSet::new());
         heard.retain(|c| {
             (c.place != Place::Line || !resolved.contains(&c.reply_to.unwrap_or(c.id)))
@@ -1450,8 +1687,25 @@ impl One<'_> {
         let others = all
             .iter()
             .any(|c| !c.is_bot && !c.by_owner(rules) && !c.body.trim().is_empty());
+        let bots = match rules.review_bots {
+            ReviewBots::All => all
+                .iter()
+                .filter(|c| c.is_bot && c.place == Place::Conversation)
+                .filter(|c| !c.body.trim().is_empty())
+                // The factory may post as an app of its own: a card that listed itself
+                // would differ from the last one on every pass, and be posted again.
+                .filter(|c| !posted.iter().any(|i| is_marked(&c.body, i)))
+                .map(|c| (c.login.clone(), c.id))
+                .collect(),
+            ReviewBots::None => vec![],
+        };
         let missing_gone = missing_finding_changed(missing, &all);
-        Ok((heard, Reviews { others, threads }, missing_gone))
+        let reviews = Reviews {
+            others,
+            bots,
+            threads,
+        };
+        Ok((heard, reviews, missing_gone))
     }
 
     /// The name of round `n`, also of its run directory.
@@ -1564,7 +1818,7 @@ impl One<'_> {
 
 fn head_changed(verified: &str, now: &str) -> String {
     format!(
-        "The branch holds {}, which the factory did not push. It verified {}.",
+        "{HOLDS}{}, which the factory did not push. It verified {}.",
         code(now),
         code(verified)
     )
@@ -1574,7 +1828,7 @@ fn head_changed(verified: &str, now: &str) -> String {
 fn stands(event: &Event) -> bool {
     matches!(
         event.payload["end"].as_str(),
-        Some("ready" | "stale_base" | "conflict")
+        Some("ready" | "stale_base" | "conflict" | "updated_left")
     ) || withdrawal(event)
         || checks_timed_out(event)
 }

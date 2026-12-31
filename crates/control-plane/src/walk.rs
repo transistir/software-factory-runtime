@@ -1,12 +1,12 @@
 //! One walk of one labelled issue (SK-01).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use adapters::github::{Get, Poll};
+use adapters::github::{Get, OpenPull, Poll};
 use adapters::harness::{self, Attempt, Outcome};
 use broker::server::Upstream;
 use effects::git::ForkPush;
@@ -20,10 +20,12 @@ use runtime::evaluation;
 use runtime::intake::{self, Outcome as Intake, RawIssue};
 use runtime::permit::{self, Live, Proposal};
 use serde_json::{Value, json};
+use time::OffsetDateTime;
 use uuid::Uuid;
-use verifier::runner::Plan;
+use verifier::runner::{Plan, Report, TestStatus, comparable};
 use verifier::{gate, proof, run as vrun};
 
+use crate::base_report;
 use crate::selection::{Action, Selection, select};
 
 /// Where things are, for one host.
@@ -369,8 +371,9 @@ fn readable_modules(command: &str) -> String {
 const CANDIDATE_BYTES: u64 = 50 << 20;
 
 /// How many trees the verifier makes, each about as large as the checkout
-/// with its dependencies: the base, the candidate and the proof.
-const VERIFIER_TREES: u64 = 3;
+/// with its dependencies: the base, the candidate, the candidate for its new tests alone,
+/// and the proof.
+const VERIFIER_TREES: u64 = 4;
 
 /// The bytes the files under `dir` take up on disk.
 fn disk_used(dir: &Path) -> Result<u64, WalkError> {
@@ -984,6 +987,109 @@ fn owners_issues(policy: &Policy, repo: &str, mut poll: Poll) -> Poll {
     poll
 }
 
+/// The open pull requests whose word the factory takes on what they fix. Anybody can open
+/// one, so only an owner's counts, or one by somebody GitHub calls an owner, member or
+/// collaborator of the repository. The factory's own are left out: its ledger and
+/// [`earlier_pr`] handle those.
+fn others_pulls(
+    policy: &Policy,
+    cfg: &Config,
+    api: &dyn Get,
+    repo: &str,
+) -> Result<Vec<OpenPull>, String> {
+    let owners = policy.repos.get(repo).map(|r| &r.owners);
+    let mut pulls = adapters::github::open_pulls(api, repo)
+        .map_err(|e| format!("cannot read open pull requests: {e}"))?;
+    pulls.retain(|pr| {
+        let trusted = owners.is_some_and(|all| all.contains(&pr.author))
+            || matches!(pr.association.as_str(), "OWNER" | "MEMBER" | "COLLABORATOR");
+        let own = pr.head_owner.eq_ignore_ascii_case(&cfg.fork_owner)
+            && pr.head_branch.starts_with("factory/");
+        trusted && !own
+    });
+    Ok(pulls)
+}
+
+/// Why somebody else is already fixing the issue, if one of [`others_pulls`] says so.
+fn claimed(pulls: &[OpenPull], repo: &str, number: u64) -> Option<String> {
+    pulls
+        .iter()
+        .find(|pr| adapters::github::closes(&pr.body, repo, number))
+        .map(|pr| format!("open pull request #{} says it closes it", pr.number))
+}
+
+/// [`claimed`], reading the pull requests now; when they cannot be read, that is why.
+fn claimed_now(
+    policy: &Policy,
+    cfg: &Config,
+    api: &dyn Get,
+    repo: &str,
+    number: u64,
+) -> Option<String> {
+    match others_pulls(policy, cfg, api, repo) {
+        Ok(pulls) => claimed(&pulls, repo, number),
+        Err(why) => Some(why),
+    }
+}
+
+/// Passes over the new issues that somebody is already fixing, saying each once a walk.
+fn unclaimed(
+    ledger: &Ledger,
+    policy: &Policy,
+    cfg: &Config,
+    api: &dyn Get,
+    mut poll: Poll,
+    said: &mut BTreeSet<u64>,
+) -> Result<Poll, WalkError> {
+    let mut new = Vec::new();
+    for issue in &poll.issues {
+        if intake::attempts(ledger, &intake::dedupe_key(issue))? == 0 {
+            new.push((issue.repo.clone(), issue.number));
+        }
+    }
+    let Some((repo, _)) = new.first() else {
+        return Ok(poll);
+    };
+    let pulls = others_pulls(policy, cfg, api, repo).map_err(step("poll"))?;
+    for (repo, number) in &new {
+        if let Some(why) = claimed(&pulls, repo, *number) {
+            if said.insert(*number) {
+                eprintln!("factory: passed over issue #{number}: {why}");
+            }
+            poll.issues.retain(|i| i.number != *number);
+        }
+    }
+    Ok(poll)
+}
+
+/// Why a build is not worth verifying, read right after it: the issue was closed or lost its
+/// label, or, before a first pull request, somebody else's now says it closes it. The check
+/// before the push stays.
+pub(crate) fn overtaken(
+    policy: &Policy,
+    cfg: &Config,
+    out: &Outside<'_>,
+    repo: &str,
+    number: u64,
+    first: bool,
+) -> Option<String> {
+    match adapters::github::poll_labelled(out.issues, repo, &cfg.label) {
+        Ok(poll) if poll.issues.iter().any(|i| i.number == number) => {}
+        Ok(_) => {
+            return Some(format!(
+                "issue #{number} is no longer open with the label {}",
+                cfg.label
+            ));
+        }
+        Err(e) => return Some(format!("cannot read issue #{number} again: {e}")),
+    }
+    // A follow-up round works on the factory's pull request, which is open already.
+    if !first {
+        return None;
+    }
+    claimed_now(policy, cfg, out.issues, repo, number)
+}
+
 /// The issue this cycle would take in; only reads. Without `retry`, which asks for one
 /// issue, one that no free model may see is passed over for the next new one, and is the
 /// answer only when no other is left.
@@ -1012,6 +1118,51 @@ fn next_issue<'a>(
         held.push(issue);
     }
     Ok(held.first().copied())
+}
+
+/// The test files the proof run needs: those that hold one of the new tests.
+fn proof_files(test_files: &[String], repro: &[String]) -> Vec<String> {
+    test_files
+        .iter()
+        .filter(|f| repro.iter().any(|id| id.starts_with(&format!("{f}::"))))
+        .cloned()
+        .collect()
+}
+
+/// Whether every new test passes when only the new tests' files run on the candidate.
+fn pass_alone(plan: &Plan, alone: Option<&Report>, repro: &[String]) -> bool {
+    alone.is_some_and(|report| {
+        comparable(plan, report).is_ok()
+            && repro
+                .iter()
+                .all(|id| report.tests.get(id) == Some(&TestStatus::Passed))
+    })
+}
+
+/// Runs one of the verifier's suites, and records when it started and ended: how long each
+/// takes is part of the run's evidence.
+fn timed<T>(
+    ledger: &mut Ledger,
+    issue_key: &str,
+    run: &str,
+    tree: &str,
+    suite: impl FnOnce() -> T,
+) -> Result<T, WalkError> {
+    let note = |ledger: &mut Ledger, kind: &str, payload: Value| {
+        let mut event = NewEvent::new(kind, Actor::system("walk"), payload);
+        event.issue = Some(issue_key.to_owned());
+        ledger.append(vec![event]).map(drop)
+    };
+    note(ledger, "suite.started", json!({ "run": run, "tree": tree }))?;
+    let began = std::time::Instant::now();
+    let ran = suite();
+    let seconds = began.elapsed().as_secs();
+    note(
+        ledger,
+        "suite.finished",
+        json!({ "run": run, "tree": tree, "seconds": seconds }),
+    )?;
+    Ok(ran)
 }
 
 /// Whether a changed file is a test the runner collects.
@@ -1303,25 +1454,55 @@ pub(crate) fn build_and_verify(
             cfg.disk,
         )
     };
-    // Check the base before paying for a build. Keep its report for the verifier's gate.
-    std::fs::create_dir_all(&base_tree).map_err(step("verifier tree"))?;
-    tree(&git_dir, &base_tree, &base)?;
-    if let Err(why) = furnish(
-        cfg,
-        &git_dir,
-        &deps,
-        &base_tree,
-        &base,
-        &format!("{run}-base"),
-        profile.commands.get("prepare"),
-    )? {
-        return Ok(Err(base_failed(why)));
-    }
-    // Install and prepare may have crossed midnight.
-    build.check_retention()?;
-    let on_base = match base_step("test", go(&base_tree, "verify-base"))? {
-        Ok(report) => report,
-        Err(why) => return Ok(Err(base_failed(why))),
+    // Check the base before paying for a build. Keep its report for the verifier's gate. A
+    // recent GREEN report of the same base, image and commands is that check already.
+    let report_key = base_report::key(cfg, profile, &plan, &base);
+    let reused = base_report::reuse(
+        ledger,
+        &cfg.run_dir,
+        repo,
+        &report_key,
+        &plan,
+        OffsetDateTime::now_utc(),
+    )?;
+    let base_reused = reused.is_some();
+    let on_base = match reused {
+        Some(kept) => {
+            let mut event = NewEvent::new(
+                "base.reused",
+                Actor::system("walk"),
+                json!({ "run": run, "from": kept.from, "commit": base }),
+            );
+            event.issue = Some(issue_key.clone());
+            ledger.append(vec![event])?;
+            // Install and prepare may have crossed midnight.
+            build.check_retention()?;
+            Some(kept.report)
+        }
+        None => {
+            std::fs::create_dir_all(&base_tree).map_err(step("verifier tree"))?;
+            tree(&git_dir, &base_tree, &base)?;
+            if let Err(why) = furnish(
+                cfg,
+                &git_dir,
+                &deps,
+                &base_tree,
+                &base,
+                &format!("{run}-base"),
+                profile.commands.get("prepare"),
+            )? {
+                return Ok(Err(base_failed(why)));
+            }
+            // Install and prepare may have crossed midnight.
+            build.check_retention()?;
+            let ran = timed(ledger, &issue_key, &run, "base", || {
+                go(&base_tree, "verify-base")
+            })?;
+            match base_step("test", ran)? {
+                Ok(report) => report,
+                Err(why) => return Ok(Err(base_failed(why))),
+            }
+        }
     };
     match gate::suite(&plan, on_base.as_ref()) {
         gate::Gate::Green => {}
@@ -1338,6 +1519,10 @@ pub(crate) fn build_and_verify(
             ))));
         }
     }
+    if !base_reused && let Some(report) = &on_base {
+        base_report::keep(ledger, &cfg.run_dir, repo, &report_key, &run, &plan, report)?;
+    }
+    crate::pass::midwalk::look(ledger, job);
     let free = sandbox::free_disk(&run_dir).map_err(step("free disk"))?;
     if let Some(why) = no_room(free, cfg.disk, tree_bytes, VERIFIER_TREES - 1) {
         return Ok(Err(Walked::Unavailable(why)));
@@ -1429,6 +1614,7 @@ pub(crate) fn build_and_verify(
         return Err(expired.into());
     }
     let outcome = ran?;
+    crate::pass::midwalk::look(ledger, job);
     // The provider's answers say whose failure it is, never the worker's own words.
     if !matches!(outcome, Outcome::Finished { .. }) && metered.usage().outage() {
         return Ok(Err(Walked::Unavailable(format!(
@@ -1495,6 +1681,10 @@ pub(crate) fn build_and_verify(
             return Ok(Err(refused_key(&metered.usage())));
         }
         return Ok(Err(Walked::NoChange));
+    }
+    // Verification takes many minutes; what would hold the push anyway stops it here.
+    if let Some(why) = overtaken(policy, cfg, out, repo, number, earlier.is_none()) {
+        return Ok(Err(Walked::EffectHeld(format!("push: {why}"))));
     }
     // A nested repository (Git reports it with a trailing slash) would be committed as a
     // link to a commit nobody can review, and Git runs its configuration when it looks in.
@@ -1606,8 +1796,12 @@ pub(crate) fn build_and_verify(
             return Ok(Err(Walked::Rejected(why.in_tree(name))));
         }
     }
-    let on_cand = go(&cand_tree, "verify-candidate").map_err(step("verify candidate"))?;
-    let on_proof = go(&proof_tree, "verify-proof").map_err(step("verify proof"))?;
+    // The candidate's own tree always gets the whole suite.
+    let on_cand = timed(ledger, &issue_key, &run, "candidate", || {
+        go(&cand_tree, "verify-candidate")
+    })?
+    .map_err(step("verify candidate"))?;
+    crate::pass::midwalk::look(ledger, job);
     let repro: Vec<String> = on_cand
         .as_ref()
         .map(|r| {
@@ -1623,8 +1817,65 @@ pub(crate) fn build_and_verify(
                 .collect()
         })
         .unwrap_or_default();
+    // The proof reads only the new tests from its run, so their files are enough, if they
+    // need no other test file. A test that reads what another file's tests write would fail
+    // alone on the base whatever the change does, and look like a proof. So the same files
+    // first run alone on a fresh copy of the candidate, and unless every new test passes
+    // there too, the proof runs the whole suite, as the candidate did.
+    let files = proof_files(&test_files, &repro);
+    let only = |tree: &Path, name: &str| {
+        vrun::run_files(
+            &plan,
+            &files,
+            tree,
+            &format!("{run}-{name}"),
+            &cfg.image,
+            cfg.verify_timeout,
+            cfg.require_rootless,
+            cfg.disk,
+        )
+    };
+    let on_proof = if files.is_empty() {
+        // No new test, so no proof whatever a run would say: the base's report stands in.
+        on_base.clone()
+    } else {
+        let alone_tree = run_dir.join("v-alone");
+        std::fs::create_dir_all(&alone_tree).map_err(step("verifier tree"))?;
+        tree(&git_dir, &alone_tree, &candidate)?;
+        let furnished = furnish(
+            cfg,
+            &git_dir,
+            &deps,
+            &alone_tree,
+            &candidate,
+            &format!("{run}-alone"),
+            profile.commands.get("prepare"),
+        )?;
+        if let Err(why) = furnished {
+            return Ok(Err(Walked::Rejected(why.in_tree("candidate"))));
+        }
+        let on_alone = timed(ledger, &issue_key, &run, "alone", || {
+            only(&alone_tree, "verify-alone")
+        })?
+        .map_err(step("verify the new tests alone"))?;
+        if pass_alone(&plan, on_alone.as_ref(), &repro) {
+            timed(ledger, &issue_key, &run, "proof", || {
+                only(&proof_tree, "verify-proof")
+            })?
+        } else {
+            timed(ledger, &issue_key, &run, "proof (whole suite)", || {
+                go(&proof_tree, "verify-proof")
+            })?
+        }
+        .map_err(step("verify proof"))?
+    };
     let gate = gate::gate(&plan, on_base.as_ref(), on_cand.as_ref());
     let proof = proof::proof(&plan, on_proof.as_ref(), on_cand.as_ref(), &repro);
+    // A kept report may be what is wrong, for example when a test has started to depend on
+    // the date since: the next walk tests the base again.
+    if base_reused && gate != gate::Gate::Green {
+        base_report::forget(ledger, repo)?;
+    }
     let accepted = decide(
         ledger,
         policy,
@@ -1701,15 +1952,22 @@ fn cycle(
     }
 
     // Intake.
-    let read_issues = || {
+    // A retry names its issue and is told why not, below; otherwise an issue that somebody is
+    // already fixing is left out of the poll.
+    let mut said = BTreeSet::new();
+    let mut read_issues = |ledger: &Ledger| {
         let poll =
             adapters::github::poll_labelled(out.issues, repo, &cfg.label).map_err(step("poll"))?;
-        Ok::<_, WalkError>(match asked {
+        let poll = match asked {
             Some(_) => poll,
             None => owners_issues(policy, repo, poll),
-        })
+        };
+        match retry {
+            Some(_) => Ok(poll),
+            None => unclaimed(ledger, policy, cfg, out.issues, poll, &mut said),
+        }
     };
-    let mut poll = read_issues()?;
+    let mut poll = read_issues(ledger)?;
     if let Some(number) = retry {
         let Some(issue) = next_issue(ledger, &poll, retry)? else {
             return Ok(Walked::NotRetried(format!(
@@ -1725,7 +1983,9 @@ fn cycle(
         if let Some(why) = crate::recovery::settle(ledger, &intake::dedupe_key(issue), asked)? {
             return Ok(Walked::NotRetried(why));
         }
-        if let Some(why) = earlier_pr(out.rest, repo, &cfg.fork_owner, number, earlier) {
+        if let Some(why) = earlier_pr(out.rest, repo, &cfg.fork_owner, number, earlier)
+            .or_else(|| claimed_now(policy, cfg, out.issues, repo, number))
+        {
             return Ok(Walked::NotRetried(why));
         }
     }
@@ -1790,7 +2050,7 @@ fn cycle(
             // Smoke runs take minutes: the issue may have been closed, edited or marked as
             // security work since. When it cannot be read, nothing is taken in, but the
             // decision its smoke runs led to is still recorded.
-            poll = match read_issues() {
+            poll = match read_issues(ledger) {
                 Ok(poll) => poll,
                 Err(e) => {
                     let _ = selection.conclude(ledger, policy)?;
@@ -1816,7 +2076,9 @@ fn cycle(
         if retry.is_some() {
             let earlier = intake::attempts(ledger, &intake::dedupe_key(issue))?;
             let owner = &cfg.fork_owner;
-            if let Some(why) = earlier_pr(out.rest, repo, owner, issue.number, earlier) {
+            if let Some(why) = earlier_pr(out.rest, repo, owner, issue.number, earlier)
+                .or_else(|| claimed_now(policy, cfg, out.issues, repo, issue.number))
+            {
                 return Ok(Walked::NotRetried(why));
             }
         }
@@ -2021,6 +2283,52 @@ pub fn record_merge(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The proof reads only the new tests from its run, so only their files are run.
+    #[test]
+    fn the_proof_runs_only_the_files_of_the_new_tests() {
+        let changed = ["a.test.ts", "b.test.ts", "c.test.ts"].map(String::from);
+        let repro = ["a.test.ts::new", "c.test.ts::x::y", "c.test.ts::z"].map(String::from);
+        assert_eq!(proof_files(&changed, &repro), ["a.test.ts", "c.test.ts"]);
+        // With no new test there is nothing to run, which must not mean the whole suite.
+        assert!(proof_files(&changed, &[]).is_empty());
+    }
+
+    /// A new test that needs another test file fails alone on any commit, so its failure
+    /// alone on the base would prove nothing: the proof then runs the whole suite.
+    #[test]
+    fn new_tests_that_fail_alone_get_the_whole_suite_as_proof() {
+        let plan = Plan {
+            command: "pnpm vitest run".into(),
+            toolchain_files: vec![],
+            toolchain: "t1".into(),
+        };
+        let report = |status: TestStatus| Report {
+            command: plan.command.clone(),
+            runner: verifier::runner::RUNNER,
+            parser: verifier::runner::PARSER,
+            toolchain: plan.toolchain.clone(),
+            exit_code: i32::from(status != TestStatus::Passed),
+            tests: BTreeMap::from([
+                ("a.test.ts::old".into(), TestStatus::Passed),
+                ("a.test.ts::new".into(), status),
+            ]),
+            file_errors: BTreeMap::new(),
+        };
+        let repro = ["a.test.ts::new".to_owned()];
+        let alone = |r: Option<&Report>| pass_alone(&plan, r, &repro);
+        assert!(alone(Some(&report(TestStatus::Passed))));
+        let failed = report(TestStatus::Failed("no such file".into()));
+        assert!(!alone(Some(&failed)));
+        assert!(!alone(Some(&report(TestStatus::Skipped))));
+        assert!(!alone(None), "no readable report");
+        let missing = ["a.test.ts::other".to_owned()];
+        let passed = report(TestStatus::Passed);
+        assert!(
+            !pass_alone(&plan, Some(&passed), &missing),
+            "it did not run"
+        );
+    }
 
     /// A verifier tree is the commit's files plus the dependencies kept from the base.
     /// Nothing the worker did to the checkout, its node_modules included, reaches it.
@@ -2281,12 +2589,12 @@ mod tests {
         assert_eq!(size_of(dir.path(), &changed), CANDIDATE_BYTES + 1);
     }
 
-    /// The last verifier run starts with all three trees on disk and still needs its own
+    /// The last verifier run starts with all four trees on disk and still needs its own
     /// allowance, the host's reserve and the room set aside for the clean-up.
     #[test]
     fn a_build_starts_only_with_room_for_the_verifier() {
         let (allowance, tree) = (8 << 30, 2 << 30);
-        let needed = allowance + (2 << 30) + (256 << 20) + 3 * tree + tree / 2;
+        let needed = allowance + (2 << 30) + (256 << 20) + 4 * tree + tree / 2;
         assert_eq!(no_room(needed, allowance, tree, VERIFIER_TREES), None);
         let why = no_room(needed - 1, allowance, tree, VERIFIER_TREES).unwrap();
         assert!(why.contains(&needed.to_string()), "{why}");
