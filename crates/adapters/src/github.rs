@@ -109,6 +109,76 @@ fn label_actors(api: &dyn Get, repo: &str, number: u64) -> Result<Vec<(String, S
     Ok(current)
 }
 
+/// An open pull request, as far as it says what it fixes.
+#[derive(Debug, Clone)]
+pub struct OpenPull {
+    pub number: u64,
+    pub body: String,
+    pub author: String,
+    /// GitHub's `author_association`: what the author is to the repository.
+    pub association: String,
+    /// Whose repository the branch is in, and its name; empty when GitHub does not say.
+    pub head_owner: String,
+    pub head_branch: String,
+}
+
+/// The most pages of open pull requests that are read, 100 to a page.
+const PULL_PAGES: usize = 30;
+
+/// Every open pull request of `repo`. More than [`PULL_PAGES`] pages is an error, not a
+/// shorter list.
+pub fn open_pulls(api: &dyn Get, repo: &str) -> Result<Vec<OpenPull>, String> {
+    let path = format!("/repos/{repo}/pulls?state=open");
+    let mut all = Vec::new();
+    for page in 1..=PULL_PAGES {
+        let batch = api.get(&format!("{path}&per_page=100&page={page}"))?;
+        let items = batch
+            .as_array()
+            .ok_or_else(|| format!("{path}: not a list"))?;
+        for item in items {
+            let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+            all.push(OpenPull {
+                number: item["number"]
+                    .as_u64()
+                    .ok_or_else(|| format!("{path}: a pull request has no number"))?,
+                body: text(&item["body"]),
+                author: text(&item["user"]["login"]),
+                association: text(&item["author_association"]),
+                head_owner: text(&item["head"]["repo"]["owner"]["login"]),
+                head_branch: text(&item["head"]["ref"]),
+            });
+        }
+        if items.len() < 100 {
+            return Ok(all);
+        }
+    }
+    Err(format!(
+        "{path}: more than {} pull requests",
+        PULL_PAGES * 100
+    ))
+}
+
+/// Whether a pull request's text says that merging it closes issue `number` of `repo`: one
+/// of GitHub's closing keywords, then `#N`, `owner/repo#N` or the issue's URL.
+pub fn closes(body: &str, repo: &str, number: u64) -> bool {
+    const KEYWORDS: [&str; 9] = [
+        "close", "closes", "closed", "fix", "fixes", "fixed", "resolve", "resolves", "resolved",
+    ];
+    let (body, repo) = (body.to_lowercase(), repo.to_lowercase());
+    let wanted = [
+        format!("#{number}"),
+        format!("{repo}#{number}"),
+        format!("https://github.com/{repo}/issues/{number}"),
+    ];
+    // Punctuation and Markdown around a word are not part of it.
+    let bare = |c: char| !c.is_alphanumeric() && c != '#';
+    let words: Vec<&str> = body.split_whitespace().collect();
+    words.windows(2).any(|pair| {
+        let keyword = pair[0].trim_matches(|c: char| !c.is_alphanumeric());
+        KEYWORDS.contains(&keyword) && wanted.iter().any(|w| w == pair[1].trim_matches(bare))
+    })
+}
+
 /// Every open issue in `repo` carrying `label`, with who applied its labels.
 pub fn poll_labelled(api: &dyn Get, repo: &str, label: &str) -> Result<Poll, String> {
     let mut poll = Poll::default();

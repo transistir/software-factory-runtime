@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use adapters::github::{Get, poll_labelled};
+use adapters::github::{Get, closes, open_pulls, poll_labelled};
 use ledger::Ledger;
 use policy::Policy;
 use runtime::intake::{self, Outcome};
@@ -138,4 +138,81 @@ fn in4_issue_text_changes_nothing() {
         policy2.decide("build", &intake::facts(&item)).is_none(),
         "a stranger's label routes nothing"
     );
+}
+
+/// GitHub's closing keywords, for this repository and this number only.
+#[test]
+fn a_pull_request_body_closes_what_github_would_close() {
+    for body in [
+        "Closes #257",
+        "close #257",
+        "Closed #257.",
+        "FIX #257",
+        "fixes: #257",
+        "Some text.\r\n(Fixed #257)",
+        "**Resolve** #257, and more",
+        "resolves luandro/guia-la#257",
+        "Resolved Luandro/Guia-La#257",
+        "closes https://github.com/luandro/guia-la/issues/257",
+        "Closes #3, closes #257",
+    ] {
+        assert!(closes(body, REPO, 257), "{body:?}");
+    }
+    for body in [
+        "",
+        "#257",
+        "see #257",
+        "Closes #2570",
+        "Closes #25",
+        "Closes 257",
+        "prefix #257",
+        "bug-fix #257",
+        "fixing #257",
+        "closes other/repo#257",
+        "closes https://github.com/other/repo/issues/257",
+        "closes https://github.com/luandro/guia-la/issues/2571",
+        "closes #257abc",
+        "closes the gap, see #257",
+    ] {
+        assert!(!closes(body, REPO, 257), "{body:?}");
+    }
+}
+
+/// Every page of open pull requests is read, and a list too long to read is an error: what
+/// it would say is not known.
+#[test]
+fn open_pull_requests_are_read_to_the_last_page_or_not_at_all() {
+    struct Pages(u64);
+    impl Get for Pages {
+        fn get(&self, path: &str) -> Result<Value, String> {
+            assert!(path.contains("/pulls?state=open"), "{path}");
+            let page: u64 = path.rsplit_once("&page=").unwrap().1.parse().unwrap();
+            let size = if page < self.0 { 100 } else { 1 };
+            let one = |n| json!({ "number": n, "body": null, "user": { "login": "a" }, "author_association": "NONE" });
+            Ok(Value::Array((0..size).map(one).collect()))
+        }
+    }
+    assert_eq!(open_pulls(&Pages(3), REPO).unwrap().len(), 201);
+    let failed = open_pulls(&Pages(u64::MAX), REPO).unwrap_err();
+    assert!(failed.contains("more than"), "{failed}");
+}
+
+#[test]
+fn a_duplicate_is_recorded_when_it_differs_from_the_last_one() {
+    let (_dir, mut ledger, policy) = setup();
+    let poll = |body| {
+        let github = github(body, "luandro");
+        poll_labelled(&github, REPO, "factory:skeleton").unwrap()
+    };
+    let (first, edited) = (poll("The date shows UTC."), poll("The hour shows UTC."));
+    for issue in [&first, &first, &first, &first, &edited, &edited, &first] {
+        intake::record(&mut ledger, &policy, &issue.issues[0]).unwrap();
+    }
+    let changed: Vec<_> = ledger
+        .events(ledger::EventFilter::kind(intake::DUPLICATE))
+        .unwrap()
+        .iter()
+        .map(|e| e.payload["revision_changed"] == true)
+        .collect();
+    assert_eq!(changed, [false, true, false]);
 }
