@@ -257,13 +257,19 @@ pub fn image_id(image: &str) -> Result<String, SandboxError> {
     }
 }
 
+/// Whether the `SecurityOptions` of `docker info` name the `rootless` option, as in
+/// `["name=seccomp,profile=builtin","name=rootless","name=cgroupns"]`.
+fn is_rootless(info: &str) -> bool {
+    info.contains("rootless")
+}
+
 /// Whether the daemon runs rootless (`docker info` security options).
 pub fn rootless() -> Result<bool, SandboxError> {
     let out = Command::new("docker")
         .args(["info", "--format", "{{json .SecurityOptions}}"])
         .output()
         .map_err(|e| SandboxError::Runtime(e.to_string()))?;
-    Ok(String::from_utf8_lossy(&out.stdout).contains("rootless"))
+    Ok(is_rootless(&String::from_utf8_lossy(&out.stdout)))
 }
 
 /// The free space a run with this allowance needs before it is started: what [`run`] asks
@@ -571,7 +577,33 @@ pub fn teardown(run: &str, workdir: &std::path::Path) {
 
 #[cfg(test)]
 mod tests {
-    use super::{SandboxError, capture, end_containers};
+    use super::{SandboxError, capture, end_containers, is_rootless};
+
+    /// A rootless daemon lists the `rootless` security option; a rootful one does not.
+    /// Output that cannot be read is answered as rootful.
+    #[test]
+    fn rootless_is_read_from_the_security_options() {
+        let rootless = r#"["name=seccomp,profile=builtin","name=rootless","name=cgroupns"]"#;
+        assert!(is_rootless(rootless));
+        let rootless_apparmor =
+            r#"["name=apparmor","name=seccomp,profile=builtin","name=rootless","name=cgroupns"]"#;
+        assert!(is_rootless(rootless_apparmor));
+
+        let rootful = r#"["name=seccomp,profile=builtin","name=cgroupns"]"#;
+        assert!(!is_rootless(rootful));
+        let rootful_plain = "[name=apparmor name=seccomp,profile=default name=cgroupns]";
+        assert!(!is_rootless(rootful_plain));
+
+        // Malformed: an empty answer, a daemon connection error and a truncated
+        // JSON array. None contains the rootless option, so the launch is refused.
+        for malformed in [
+            "",
+            "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?",
+            r#"["name=seccomp,profile=builtin","name=root"#,
+        ] {
+            assert!(!is_rootless(malformed), "{malformed:?}");
+        }
+    }
 
     /// Only a container that is gone may be passed over.
     #[test]

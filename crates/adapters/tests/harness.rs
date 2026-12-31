@@ -1,7 +1,9 @@
 //! The OpenCode adapter for the walking skeleton. The container test needs Docker and
 //! a pinned OpenCode binary in `FACTORY_TEST_OPENCODE`, so it is `#[ignore]`d.
 
+use std::collections::BTreeMap;
 use std::os::unix::net::UnixListener;
+use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -10,6 +12,7 @@ use adapters::harness::{self, Attempt, Outcome};
 use broker::server::{self, Response, Upstream};
 use broker::{Audit, Broker, Outbound, Refusal, Route};
 use policy::Policy;
+use policy::role::Role;
 
 const POLICY: &str = include_str!("../../../policy/factory.toml");
 
@@ -68,6 +71,98 @@ fn opencode_gets_xdg_directories_in_the_throwaway_home_whatever_the_image_sets()
         let set = format!("XDG_{name}_HOME=/home/worker/");
         assert!(args.iter().any(|a| a.starts_with(&set)), "{set}");
     }
+}
+
+/// Issue #3 (LG17): the worker's sandbox context holds only its task. Over the
+/// argument builder: the read-only mounts are exactly the harness binary and its
+/// config (plus the broker forwarder in the rendered command), no environment
+/// variable or mount names the ledger, and the prompt is the rendered builder role
+/// verbatim, with no ledger history appended.
+#[test]
+fn worker_context_mounts_only_the_harness_and_the_rendered_role_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // The real factory builder role, rendered with the issue fields the walk gives it.
+    let roles = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../roles");
+    let role = Role::load(&roles, "builder").unwrap();
+    let values = BTreeMap::from([
+        ("repo", "luandro/guia-la".to_owned()),
+        ("number", "7".to_owned()),
+        ("title", "Hours show UTC".to_owned()),
+        ("body", "hour(12) should be 9.".to_owned()),
+    ]);
+    let prompt = role.render(&values).unwrap();
+
+    let mut a = attempt(dir.path());
+    a.prompt = prompt.clone();
+    let spec = harness::spec(&a).unwrap();
+
+    // The extra read-only mounts are exactly what the harness needs: its binary and
+    // the factory config. Nothing from the host's ledger or run state is added.
+    let read_only: Vec<&str> = spec
+        .read_only
+        .iter()
+        .map(|(_, inside)| inside.as_str())
+        .collect();
+    assert_eq!(
+        read_only,
+        ["/opt/factory/opencode", "/opt/factory/opencode.json"]
+    );
+
+    // No environment variable or mount source/destination names the ledger.
+    let mut named = Vec::new();
+    for (key, value) in &spec.env {
+        named.push(key.clone());
+        named.push(value.clone());
+    }
+    for (host, inside) in spec.read_only.iter().chain(spec.writable.iter()) {
+        named.push(host.display().to_string());
+        named.push(inside.clone());
+    }
+    named.push(spec.workdir.display().to_string());
+    if let Some(link) = &spec.broker {
+        named.push(link.socket.display().to_string());
+        named.push(link.forwarder.display().to_string());
+    }
+    assert!(
+        named
+            .iter()
+            .all(|n| !n.to_ascii_lowercase().contains("ledger")),
+        "a sandbox context names the ledger: {named:?}"
+    );
+
+    // The prompt is the last command argument and is exactly the rendered role.
+    assert_eq!(
+        spec.command.last().map(String::as_str),
+        Some(prompt.as_str())
+    );
+
+    // The rendered `docker run` arguments keep that prompt as one argv element, add
+    // the broker forwarder as the only other read-only mount, and contain no ledger
+    // reference anywhere.
+    let args = sandbox::docker_args(&spec).unwrap();
+    assert_eq!(args.last(), Some(&prompt));
+    assert_eq!(args.iter().filter(|a| a.as_str() == prompt).count(), 1);
+
+    let readonly_mounts: Vec<&str> = args
+        .iter()
+        .filter(|a| a.starts_with("type=bind,") && a.contains(",readonly"))
+        .filter_map(|a| a.split(',').find_map(|kv| kv.strip_prefix("dst=")))
+        .collect();
+    assert_eq!(
+        readonly_mounts,
+        [
+            "/opt/factory/forwarder",
+            "/opt/factory/opencode",
+            "/opt/factory/opencode.json"
+        ]
+    );
+
+    let command_line = args.join(" ");
+    assert!(
+        !command_line.to_ascii_lowercase().contains("ledger"),
+        "docker arguments name the ledger: {command_line}"
+    );
 }
 
 #[test]

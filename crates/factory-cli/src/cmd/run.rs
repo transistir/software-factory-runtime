@@ -415,3 +415,144 @@ fn sandbox_disk(doc: &toml::Table) -> u64 {
         .and_then(|g| u64::try_from(g).ok())
         .map_or(control_plane::DEFAULT_DISK, |g| g << 30)
 }
+
+#[cfg(test)]
+mod po3_tests {
+    use super::*;
+
+    /// A valid but stricter policy a candidate PR could place in the target repo as
+    /// `policy/factory.toml`: version 99, maintenance manual.
+    const TARGET_POLICY: &str = r#"
+version = 99
+
+[repos."luandro/guia-la"]
+data_class = "public"
+
+[repos."luandro/guia-la".automation]
+maintenance = "manual"
+"#;
+
+    /// PO3: a candidate PR in a target repo that edits a file named policy, and policy
+    /// keys added to the run config or the repository profile, cannot change the parsed
+    /// factory policy. The loader reads the one factory policy the config names.
+    #[test]
+    fn po3_target_policy_profile_and_config_cannot_change_the_factory_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let factory_dir = tmp.path().join("factory");
+        std::fs::create_dir_all(&factory_dir).unwrap();
+        let target = tmp.path().join("target-checkout");
+        std::fs::create_dir_all(target.join("policy")).unwrap();
+
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let real_policy = manifest.join("../../policy/factory.toml");
+        let real_profile = manifest.join("../../targets/guia-la/profile.toml");
+        let policy_text = std::fs::read_to_string(&real_policy).unwrap();
+        let profile_text = std::fs::read_to_string(&real_profile).unwrap();
+        let shipped = Policy::parse(&policy_text).unwrap();
+
+        // The target's policy file is a real, stricter policy on its own.
+        std::fs::write(target.join("policy/factory.toml"), TARGET_POLICY).unwrap();
+        let candidate = Policy::parse(TARGET_POLICY).unwrap();
+        assert_eq!(candidate.version, 99);
+        assert_ne!(
+            shipped.ceiling("luandro/guia-la", "maintenance"),
+            policy::Automation::Manual,
+            "the target's policy must differ, or this test proves nothing"
+        );
+        assert_eq!(
+            candidate.ceiling("luandro/guia-la", "maintenance"),
+            policy::Automation::Manual
+        );
+
+        // The config points at a mutable copy of the profile and the factory policy.
+        let profile_path = factory_dir.join("profile.toml");
+        std::fs::write(&profile_path, &profile_text).unwrap();
+        let config_path = factory_dir.join("factory-run.toml");
+        let write_config = |extra: &str| {
+            let toml = format!(
+                r#"ledger = "{ledger}"
+policy = "{policy}"
+profile = "{profile}"
+label = "factory:skeleton"
+target_url = "{target}"
+fork_url = "/nonexistent/fork.git"
+fork_owner = "factory-fork"
+run_dir = "{runs}"
+image = "factory/guia-la:warm"
+opencode = "/opt/factory/opencode"
+forwarder = "/opt/factory/factory-forwarder"
+{extra}
+
+[observed]
+default_token_read_only = true
+secret_environments_need_reviewer = true
+connected_systems = ["github-actions"]
+builds_fork_with_secrets = []
+"#,
+                ledger = factory_dir.join("ledger.db").display(),
+                policy = real_policy.display(),
+                profile = profile_path.display(),
+                target = target.display(),
+                runs = factory_dir.join("runs").display(),
+                extra = extra,
+            );
+            std::fs::write(&config_path, toml).unwrap();
+        };
+
+        write_config("");
+        let loaded = load(&config_path, Builder::Default).expect("the real config loads");
+        assert_eq!(loaded.policy.version, shipped.version);
+        assert_eq!(
+            loaded.policy.ceiling("luandro/guia-la", "maintenance"),
+            shipped.ceiling("luandro/guia-la", "maintenance")
+        );
+        assert_eq!(
+            loaded.policy.builder(Builder::Default).unwrap().model,
+            shipped.builder(Builder::Default).unwrap().model
+        );
+
+        // Policy tables copied into the run config are ignored, not merged.
+        write_config(
+            r#"version = 99
+[repos."luandro/guia-la".automation]
+maintenance = "manual"
+[build]
+model = "evil-model"
+"#,
+        );
+        let loaded = load(&config_path, Builder::Default).expect("unknown config keys are ignored");
+        assert_eq!(loaded.policy.version, shipped.version);
+        assert_eq!(
+            loaded.policy.ceiling("luandro/guia-la", "maintenance"),
+            shipped.ceiling("luandro/guia-la", "maintenance")
+        );
+        assert_eq!(
+            loaded.policy.builder(Builder::Default).unwrap().model,
+            shipped.builder(Builder::Default).unwrap().model
+        );
+
+        // A profile that carries policy/automation keys is refused by its schema.
+        std::fs::write(
+            &profile_path,
+            format!("{profile_text}\n[automation]\nmaintenance = \"autopilot\"\n"),
+        )
+        .unwrap();
+        let err = match load(&config_path, Builder::Default) {
+            Err(err) => err,
+            Ok(_) => panic!("a profile carrying automation keys must be refused"),
+        };
+        assert!(
+            err.contains("automation") || err.contains("schema"),
+            "{err}"
+        );
+
+        // The clean profile loads the unchanged factory policy again.
+        std::fs::write(&profile_path, &profile_text).unwrap();
+        let loaded = load(&config_path, Builder::Default).unwrap();
+        assert_eq!(loaded.policy.version, shipped.version);
+        assert_eq!(
+            loaded.policy.ceiling("luandro/guia-la", "maintenance"),
+            shipped.ceiling("luandro/guia-la", "maintenance")
+        );
+    }
+}
