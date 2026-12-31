@@ -64,6 +64,9 @@ const MISSING_FINDING_CHANGED: &str = "A finding whose answer was missing was ed
 const BASE_WITHDRAWAL: &str =
     "The factory withdraws its merge recommendation because the base check failed.";
 
+#[path = "midwalk.rs"]
+pub(crate) mod midwalk;
+
 /// How a pull request stands after a pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Followed {
@@ -197,6 +200,7 @@ fn pass(
             out,
             now,
             pr: &pr,
+            tell_only: false,
         };
         let followed = one.follow(ledger, run_round);
         all.push(Stands {
@@ -248,6 +252,8 @@ struct One<'a> {
     out: &'a Outside<'a>,
     now: OffsetDateTime,
     pr: &'a Pr,
+    /// Inside a walk: see [`midwalk`].
+    tell_only: bool,
 }
 
 impl One<'_> {
@@ -262,6 +268,10 @@ impl One<'_> {
             .map_err(|e| read("pull request", e))?;
         let used = self.rounds(ledger)?;
         let next = self.run(used.started + 1);
+        // Only a pass ends a round, and it looks no more at a pull request recorded as merged.
+        if self.tell_only && self.cfg.run_dir.join(&next).exists() {
+            return Ok(midwalk::left());
+        }
         if shown.merged || !shown.open {
             // No round follows that would end the one an earlier pass died in.
             crate::work::end_dead_run(self.cfg, &next)?;
@@ -443,6 +453,9 @@ impl One<'_> {
             return Ok(
                 held.unwrap_or_else(|| Followed::Waiting("waiting to retry the base suite".into()))
             );
+        }
+        if self.tell_only {
+            return Ok(midwalk::left());
         }
         let mut findings: Vec<Finding> = ours.iter().map(|r| of_check(r)).collect();
         findings.extend(comments.iter().map(of_comment));
