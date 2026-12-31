@@ -436,12 +436,9 @@ impl One<'_> {
             return self.ask(ledger, candidate, &why);
         }
         // Everything up to here calls no model, so it goes on after the last day.
-        let build = crate::smoke::named(self.policy, self.cfg)?;
-        if let Err(expired) = RetentionExpired::check(
-            &build.route,
-            build.zero_retention_through,
-            self.now.to_offset(UtcOffset::UTC).date(),
-        ) {
+        let today = self.now.to_offset(UtcOffset::UTC).date();
+        let build = crate::smoke::named(self.policy, self.cfg, today)?;
+        if let Err(expired) = RetentionExpired::check(&build.route, build.retention(), today) {
             return self.hold_for_retention(ledger, candidate, expired);
         }
         if let Some(why) = crate::work::outage_pause(ledger, self.now)? {

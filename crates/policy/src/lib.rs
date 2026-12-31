@@ -132,6 +132,33 @@ pub struct Build {
     /// Last UTC day covered by the strong builder's zero-retention agreement.
     #[serde(default, deserialize_with = "retention_date")]
     pub zero_retention_through: Option<Date>,
+    /// The strong builder's stand-in from the day after [`Self::zero_retention_through`]. The
+    /// schema refuses it on the default builder.
+    pub fallback: Option<Fallback>,
+    /// Set only by [`Self::on`], never by the policy file: this is the stand-in.
+    #[serde(skip)]
+    pub listed: bool,
+}
+
+/// Another model on the same route, whose zero retention has no last day.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Fallback {
+    pub model: String,
+}
+
+/// What says that a build's provider keeps nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Retention {
+    /// The policy, up to and including this UTC day; `None` when it names no day.
+    Through(Option<Date>),
+    /// The provider's public model list, read before each run.
+    Listed,
+}
+
+impl From<Option<Date>> for Retention {
+    fn from(through: Option<Date>) -> Self {
+        Self::Through(through)
+    }
 }
 
 fn retention_date<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Date>, D::Error> {
@@ -153,20 +180,54 @@ pub enum RetentionExpired {
 }
 
 impl RetentionExpired {
-    pub fn check(route: &str, through: Option<Date>, today: Date) -> Result<(), Self> {
-        match through {
-            None if route == "opencode-go" => Err(Self::Missing),
-            Some(last_day) if today > last_day => Err(Self::Expired(last_day)),
+    pub fn check(route: &str, by: impl Into<Retention>, today: Date) -> Result<(), Self> {
+        match by.into() {
+            Retention::Through(None) if route == "opencode-go" => Err(Self::Missing),
+            Retention::Through(Some(last_day)) if today > last_day => Err(Self::Expired(last_day)),
             _ => Ok(()),
         }
     }
 }
 
 impl Build {
+    /// The build to use on `today`: this one, or its stand-in once the last day of the
+    /// zero-retention agreement is over. A policy that names no day gets no stand-in.
+    pub fn on(&self, today: Date) -> Self {
+        match (&self.fallback, self.zero_retention_through) {
+            (Some(_), Some(last_day)) if today > last_day => {
+                self.stand_in().unwrap_or_else(|| self.clone())
+            }
+            _ => self.clone(),
+        }
+    }
+
+    /// [`Self::on`] this UTC day.
+    pub fn now(&self) -> Self {
+        self.on(OffsetDateTime::now_utc().date())
+    }
+
+    /// The stand-in, whatever the day, if the policy names one.
+    pub fn stand_in(&self) -> Option<Self> {
+        self.fallback.as_ref().map(|other| Self {
+            model: other.model.clone(),
+            zero_retention_through: None,
+            fallback: None,
+            listed: true,
+            ..self.clone()
+        })
+    }
+
+    pub fn retention(&self) -> Retention {
+        match self.listed {
+            true => Retention::Listed,
+            false => Retention::Through(self.zero_retention_through),
+        }
+    }
+
     pub fn check_retention(&self) -> Result<(), RetentionExpired> {
         RetentionExpired::check(
             &self.route,
-            self.zero_retention_through,
+            self.retention(),
             OffsetDateTime::now_utc().date(),
         )
     }

@@ -56,8 +56,8 @@ pub fn turn(
     cfg: &Config,
     out: &Outside<'_>,
 ) -> Result<Turn, WalkError> {
-    let build = crate::smoke::named(policy, cfg)?;
-    if let Some(why) = needs_a_person(build) {
+    let build = crate::smoke::named(policy, cfg, OffsetDateTime::now_utc().date())?;
+    if let Some(why) = needs_a_person(&build) {
         return Err(WalkError::Step(why));
     }
     end_dead_walks(ledger, policy, profile, cfg)?;

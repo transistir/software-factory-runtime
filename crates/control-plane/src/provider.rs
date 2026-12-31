@@ -6,7 +6,7 @@
 
 use broker::server::Upstream;
 use broker::{Outbound, Route};
-use policy::Build;
+use policy::{Build, Retention};
 use serde_json::Value;
 
 use crate::walk::WalkError;
@@ -81,18 +81,35 @@ impl Provider {
 
     /// The build `model` points at today, read from the provider's public list without a
     /// key; `None` for a provider that has no such list. A list that cannot be read or
-    /// does not say is an error: the entry would not be known.
+    /// does not say is an error: the entry would not be known. For a build whose zero
+    /// retention rests on that list, so is a list that does not promise it.
     pub fn canonical_model(
         &self,
-        model: &str,
+        build: &Build,
         upstream: &dyn Upstream,
     ) -> Result<Option<String>, WalkError> {
+        let model = &build.model;
+        let promised = build.retention() == Retention::Listed;
         let Some(url) = self.model_list else {
-            return Ok(None);
+            return match promised {
+                true => Err(WalkError::Step(format!(
+                    "no public list says that {model} keeps nothing"
+                ))),
+                false => Ok(None),
+            };
         };
-        read_list(url, upstream)?
-            .iter()
-            .find(|m| m["id"] == model)
+        let models = read_list(url, upstream)?;
+        let mut named = models.iter().filter(|m| m["id"] == model.as_str());
+        let listed = named.next();
+        if promised
+            && (named.next().is_some()
+                || !listed.is_some_and(|m| m["go"]["zdr"] == true && m["go"]["training"] == false))
+        {
+            return Err(WalkError::Step(format!(
+                "model list {url}: does not say that {model} keeps nothing and trains on nothing"
+            )));
+        }
+        listed
             .and_then(|m| m["canonical_id"].as_str())
             .map(|id| Some(id.to_owned()))
             .ok_or_else(|| {

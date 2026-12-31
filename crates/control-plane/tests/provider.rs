@@ -135,6 +135,40 @@ fn the_strong_entry_names_the_build_the_id_points_at() {
     assert_ne!(entry, later);
 }
 
+/// The stand-in has no last day of its own: what the public list says before each run counts,
+/// and anything but a plain promise means no run.
+#[test]
+fn the_stand_in_is_used_only_while_the_list_promises_that_nothing_is_kept() {
+    let glm = build(Builder::Strong).stand_in().unwrap();
+    let ask = |models: &str| {
+        let list = Answers::new(200, &format!(r#"{{"data":[{models}]}}"#));
+        smoke::entry(&config(), &glm, &role(), &list)
+    };
+    let model = |go: &str| format!(r#"{{"id":"glm-5.4","canonical_id":"zhipuai/glm-5.4"{go}}}"#);
+    let good = model(r#","go":{"zdr":true,"training":false}"#);
+    let entry = ask(&good).unwrap();
+    assert_eq!(entry.model, "glm-5.4");
+    assert_eq!(entry.canonical_model.as_deref(), Some("zhipuai/glm-5.4"));
+    for go in [
+        "",
+        r#","go":{}"#,
+        r#","go":{"zdr":true}"#,
+        r#","go":{"zdr":false,"training":false}"#,
+        r#","go":{"zdr":"true","training":false}"#,
+        r#","go":{"zdr":true,"training":true}"#,
+    ] {
+        assert!(ask(&model(go)).is_err(), "{go}");
+    }
+    let twice = format!("{good},{}", model(r#","go":{"zdr":false,"training":true}"#));
+    assert!(ask(&twice).is_err());
+
+    // A provider without such a list promises nothing.
+    let mut elsewhere = glm.clone();
+    elsewhere.route = "openrouter".into();
+    let nobody = Answers::new(500, "");
+    assert!(smoke::entry(&config(), &elsewhere, &role(), &nobody).is_err());
+}
+
 /// Without knowing the build, nothing is smoked or built.
 #[test]
 fn an_unreadable_model_list_gives_no_entry() {
@@ -247,4 +281,7 @@ fn live_model_list_names_the_strong_model() {
     let entry = smoke::entry(&config(), &build(Builder::Strong), &role(), &https).unwrap();
     println!("{:?}", entry.canonical_model);
     assert!(entry.canonical_model.unwrap().starts_with("deepseek/"));
+    let glm = build(Builder::Strong).stand_in().unwrap();
+    let entry = smoke::entry(&config(), &glm, &role(), &https).unwrap();
+    assert!(entry.canonical_model.unwrap().starts_with("zhipuai/"));
 }

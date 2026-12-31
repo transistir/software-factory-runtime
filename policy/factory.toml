@@ -5,7 +5,7 @@
 # Walking skeleton (SK): this is the thinnest version. It holds the one pilot
 # repository and the one build rule. The other default dials of part 12 arrive with
 # M0-03; a key left out takes its default from the part 12 table.
-version = 6
+version = 7
 
 [repos."luandro/guia-la"]
 data_class = "public"        # public | internal | private | security
@@ -56,6 +56,10 @@ route = "opencode-go"        # paid from the owner's OpenCode Go plan; public da
 model = "deepseek-v4.1-flash"
 timeout_minutes = 30
 zero_retention_through = "2026-12-31" # inclusive UTC date from https://opencode.ai/docs/go/
+# From the day after, until the date above is renewed (owner, 2026-12-31: GLM-5.4). Used only
+# while OpenCode's public model list says the model keeps nothing and trains on nothing. It
+# needs its own smoke run, and uses up the plan about eight times as fast.
+fallback = { model = "glm-5.4" }
 
 # Smoke, suites and shadow runs are jobs of the factory, not of an issue: they reserve
 # against this allowance and never against an issue's budget (part 13, Evaluation jobs).

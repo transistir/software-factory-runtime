@@ -2,7 +2,7 @@
 //! `policy/factory.toml` and its one build rule.
 
 use ledger::{Actor, DecisionContext, Ledger, Verdict};
-use policy::{Automation, Builder, Policy, PolicyError, PolicyStore};
+use policy::{Automation, Builder, Policy, PolicyError, PolicyStore, Retention, RetentionExpired};
 use serde_json::json;
 
 const SHIPPED: &str = include_str!("../../../policy/factory.toml");
@@ -225,6 +225,59 @@ fn the_retention_date_belongs_to_the_strong_builder_and_must_be_a_real_day() {
         "[build]\nzero_retention_through = \"2026-12-31\"",
     );
     assert!(Policy::parse(&default).is_err());
+}
+
+/// The stand-in takes over the day after the agreement ends, never before and never when no
+/// day is named, and only the paid route may have one.
+#[test]
+fn the_strong_builder_has_a_stand_in_from_the_day_after_its_agreement() {
+    let strong = Policy::parse(SHIPPED).unwrap().strong_build.unwrap();
+    let last_day = strong.zero_retention_through.unwrap();
+    let next_day = last_day.next_day().unwrap();
+
+    let before = strong.on(last_day);
+    assert_eq!(before.model, "deepseek-v4.1-flash");
+    assert_eq!(before.retention(), Retention::Through(Some(last_day)));
+
+    let after = strong.on(next_day);
+    assert_eq!(
+        (after.route.as_str(), after.model.as_str()),
+        ("opencode-go", "glm-5.4")
+    );
+    assert_eq!(after.retention(), Retention::Listed);
+    assert!(RetentionExpired::check(&after.route, after.retention(), next_day).is_ok());
+    assert!(after.stand_in().is_none());
+
+    let mut undated = strong.clone();
+    undated.zero_retention_through = None;
+    let undated = undated.on(next_day);
+    assert_eq!(undated.model, "deepseek-v4.1-flash");
+    assert_eq!(
+        RetentionExpired::check(&undated.route, undated.retention(), next_day),
+        Err(RetentionExpired::Missing)
+    );
+    let mut alone = strong;
+    alone.fallback = None;
+    let alone = alone.on(next_day);
+    assert_eq!(
+        RetentionExpired::check(&alone.route, alone.retention(), next_day),
+        Err(RetentionExpired::Expired(last_day))
+    );
+
+    let line = "fallback = { model = \"glm-5.4\" }\n";
+    assert!(SHIPPED.contains(line));
+    let plain = SHIPPED.replace(line, "");
+    for bad in [
+        plain.replace("[build]\n", &format!("[build]\n{line}")),
+        SHIPPED.replace("route = \"opencode-go\"", "route = \"openrouter\""),
+        SHIPPED.replace(
+            "{ model = \"glm-5.4\" }",
+            "{ model = \"glm-5.4\", listed = true }",
+        ),
+        SHIPPED.replace(line, &format!("{line}listed = true\n")),
+    ] {
+        assert!(Policy::parse(&bad).is_err());
+    }
 }
 
 /// The source belongs to the default builder on a provider with free models. Without it the
