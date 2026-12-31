@@ -21,6 +21,15 @@
         "runs_per_day": { "type": "integer", "minimum": 1, "maximum": 1000 }
       }
     },
+    "nodes": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "keep_cpu": { "type": "integer", "minimum": 0, "maximum": 1024 },
+        "keep_memory_gb": { "type": "integer", "minimum": 0, "maximum": 4096 },
+        "keep_disk_gb": { "type": "integer", "minimum": 0, "maximum": 1048576 }
+      }
+    },
     "routers": {
       "type": "object",
       "propertyNames": {

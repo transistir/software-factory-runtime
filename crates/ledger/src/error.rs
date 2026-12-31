@@ -143,6 +143,24 @@ pub enum LedgerError {
     #[error("{what} must not be empty")]
     Empty { what: &'static str },
 
+    /// The node cannot take the run now. Nothing was reserved.
+    #[error("no room on {node}: {needed} {what} needed, {free} free")]
+    NoRoom {
+        node: String,
+        what: &'static str,
+        needed: u64,
+        free: u64,
+    },
+
+    #[error("run {run} already holds a reservation")]
+    RunAlreadyReserved { run: String },
+
+    #[error("no open reservation {id}")]
+    ReservationNotFound { id: Uuid },
+
+    #[error("{what} must be more than zero and fit the ledger")]
+    InvalidAmount { what: &'static str },
+
     /// An invariant the ledger relies on did not hold. The transaction is not committed.
     #[error("internal ledger error: {detail}")]
     Internal { detail: &'static str },
@@ -255,7 +273,10 @@ impl LedgerError {
             Self::IdempotencyConflict { .. } => "IDEMPOTENCY_CONFLICT",
             Self::RetryBlocked { .. } => "RETRY_BLOCKED",
             Self::ReplayMismatch { .. } => "REPLAY_MISMATCH",
-            Self::Empty { .. } => "INVALID_INPUT",
+            Self::Empty { .. } | Self::InvalidAmount { .. } => "INVALID_INPUT",
+            Self::NoRoom { .. } => "NO_ROOM",
+            Self::RunAlreadyReserved { .. } => "RUN_ALREADY_RESERVED",
+            Self::ReservationNotFound { .. } => "RESERVATION_NOT_FOUND",
             Self::Internal { .. } => "INTERNAL",
             Self::OperationAlreadyPlanned { .. } => "OPERATION_EXISTS",
             Self::ApprovalRequired { .. } => "APPROVAL_REQUIRED",
@@ -274,7 +295,7 @@ impl LedgerError {
     /// Whether the same call may simply be tried again.
     pub fn is_retryable(&self) -> bool {
         match self {
-            Self::WriterLocked { .. } | Self::SchemaTooOld { .. } => true,
+            Self::WriterLocked { .. } | Self::SchemaTooOld { .. } | Self::NoRoom { .. } => true,
             Self::Sqlite(e) => matches!(
                 e,
                 SqliteError::SqliteFailure(code, _)

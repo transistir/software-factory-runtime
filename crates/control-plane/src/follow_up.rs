@@ -19,6 +19,7 @@ use runtime::permit::{self, Proposal};
 use runtime::{evaluation, intake};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use crate::walk::{
     ANSWERS, Candidate, Config, Earlier, Job, Outside, Reason, WalkError, Walked, build_and_verify,
@@ -168,17 +169,25 @@ pub fn round(
     // Started and never ended: the factory died in it. It ends here and still counts, so
     // its model cost is not spent twice.
     let dead = run_dir.exists();
+    // The slot this round's own `attempt` reserves, if it got that far. Released on every
+    // way out below.
+    let mut held: Option<Uuid> = None;
     let result = if dead {
         // Until GitHub says whether its push landed, the round has no end to record.
         Ok(died(
             ledger, policy, profile, cfg, out, opened, findings, &run_dir,
         )?)
     } else {
-        attempt(ledger, policy, profile, cfg, out, opened, findings, &run)
+        attempt(
+            ledger, policy, profile, cfg, out, opened, findings, &run, &mut held,
+        )
     };
     // The answer to its push was lost: as after a death, the round has no end until GitHub
     // says whether the push landed. The next pass asks, and then has the answers too.
     if result.is_err() && last_push(ledger, profile, opened)?.is_some_and(|i| open(&i)) {
+        if let Some(id) = held.take() {
+            crate::slots::release(ledger, policy, id, "the run ended");
+        }
         return result;
     }
     let ended = match &result {
@@ -217,6 +226,10 @@ pub fn round(
         && let Err(e) = sandbox::tidy(&run, image, &run_dir)
     {
         eprintln!("factory: could not tidy {}: {e}", run_dir.display());
+    }
+    // Every other way out releases the slot here, after tidy and before the round event.
+    if let Some(id) = held.take() {
+        crate::slots::release(ledger, policy, id, "the run ended");
     }
     let (base_tip, evidence) = if base_failed.is_some() {
         // The round still verifies against the original base. A change to the branch tip
@@ -314,6 +327,7 @@ fn attempt(
     opened: &Opened,
     findings: &[Finding],
     run: &str,
+    held: &mut Option<Uuid>,
 ) -> Result<Round, WalkError> {
     let item = &opened.item;
     let issue_key = item["dedupe_key"].as_str().unwrap_or_default();
@@ -375,6 +389,12 @@ fn attempt(
             )));
         }
         Ok(_) => {}
+    }
+    // Reserve the round before its directory exists. With no room the round waits and is not
+    // counted: nothing below created `run_dir`.
+    match crate::slots::reserve(ledger, policy, cfg, profile.repo.as_str(), run)? {
+        Ok(id) => *held = Some(id),
+        Err(waiting) => return Ok(Round::Stopped(waiting)),
     }
     let run_dir = cfg.run_dir.join(run);
     let job = Job {

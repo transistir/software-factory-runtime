@@ -146,6 +146,8 @@ fn load(path: &Path, builder: Builder) -> Result<Loaded, String> {
             .get("free_models")
             .and_then(Value::as_str)
             .map(|path| dir.join(path)),
+        // Production measures the host; tests inject a fixed offer.
+        offer: None,
     };
     Ok(Loaded {
         ledger: p("ledger")?,

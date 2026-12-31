@@ -12,7 +12,7 @@ use crate::error::LedgerError;
 use crate::event;
 
 /// Newest schema version this binary knows.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Schema version of the event envelope itself: the `schema_version` every event
 /// carries. An event with any other version is refused.
@@ -202,11 +202,54 @@ const MIGRATION_001: &str = concat!(
     "CREATE INDEX effect_intents_by_state ON effect_intents(state);\n",
 );
 
+const MIGRATION_002: &str = r"
+-- Capacity a run holds while it lasts (part 20). Two rows per run: build and verify.
+CREATE TABLE slots (
+    reservation  TEXT NOT NULL,
+    share        TEXT NOT NULL CHECK (share IN ('build','verify')),
+    repo         TEXT NOT NULL,
+    run          TEXT NOT NULL,
+    run_dir      TEXT NOT NULL,
+    node         TEXT NOT NULL,
+    cpu_milli    INTEGER NOT NULL CHECK (cpu_milli > 0),
+    memory_bytes INTEGER NOT NULL CHECK (memory_bytes > 0),
+    disk_bytes   INTEGER NOT NULL CHECK (disk_bytes > 0),
+    reserved_seq INTEGER NOT NULL REFERENCES commits(sequence),
+    released_seq INTEGER REFERENCES commits(sequence),
+    PRIMARY KEY (reservation, share)
+);
+CREATE UNIQUE INDEX slots_one_open_run ON slots(repo, run, share) WHERE released_seq IS NULL;
+CREATE INDEX slots_open_by_node ON slots(node) WHERE released_seq IS NULL;
+CREATE TRIGGER slots_no_delete BEFORE DELETE ON slots
+    BEGIN SELECT RAISE(ABORT, 'slots are append-only'); END;
+-- INSERT OR REPLACE must not rewrite a row.
+CREATE TRIGGER slots_before_insert BEFORE INSERT ON slots
+    WHEN EXISTS (SELECT 1 FROM slots WHERE share = NEW.share AND
+        (reservation = NEW.reservation
+         OR (repo = NEW.repo AND run = NEW.run AND released_seq IS NULL)))
+    BEGIN SELECT RAISE(ABORT, 'slots are append-only'); END;
+-- An open row may only grow its disk or be released. A released row never changes.
+CREATE TRIGGER slots_only_grow_or_end BEFORE UPDATE ON slots
+    WHEN OLD.released_seq IS NOT NULL
+      OR NEW.reservation <> OLD.reservation OR NEW.share <> OLD.share
+      OR NEW.repo <> OLD.repo OR NEW.run <> OLD.run
+      OR NEW.run_dir <> OLD.run_dir OR NEW.node <> OLD.node
+      OR NEW.cpu_milli <> OLD.cpu_milli OR NEW.memory_bytes <> OLD.memory_bytes
+      OR NEW.reserved_seq <> OLD.reserved_seq OR NEW.disk_bytes < OLD.disk_bytes
+    BEGIN SELECT RAISE(ABORT, 'slots are append-only'); END;
+";
+
 /// Every migration this binary can apply, in order.
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    sql: MIGRATION_001,
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        sql: MIGRATION_001,
+    },
+    Migration {
+        version: 2,
+        sql: MIGRATION_002,
+    },
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MigrateOutcome {
@@ -297,8 +340,9 @@ mod tests {
 
     #[test]
     fn dry_run_says_what_would_be_applied() {
-        assert_eq!(pending(0, MIGRATIONS).unwrap(), [1]);
-        assert_eq!(pending(1, MIGRATIONS).unwrap(), Vec::<u32>::new());
+        assert_eq!(pending(0, MIGRATIONS).unwrap(), [1, 2]);
+        assert_eq!(pending(1, MIGRATIONS).unwrap(), [2]);
+        assert_eq!(pending(2, MIGRATIONS).unwrap(), Vec::<u32>::new());
         assert_eq!(MIGRATIONS.last().unwrap().version, super::SCHEMA_VERSION);
         assert!(matches!(
             pending(super::SCHEMA_VERSION + 1, MIGRATIONS),
@@ -308,34 +352,75 @@ mod tests {
     }
 
     #[test]
+    fn schema_1_becomes_2_and_keeps_its_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = Connection::open(dir.path().join("ledger.db")).unwrap();
+        assert_eq!(
+            migrate(&mut conn, &MIGRATIONS[..1]).unwrap(),
+            MigrateOutcome::Migrated { from: 0, to: 1 }
+        );
+        let mut slots = crate::event::Slots::default();
+        let stored = slots
+            .append(
+                &conn,
+                crate::event::NewEvent::new(
+                    "before.upgrade",
+                    crate::event::Actor::person("owner"),
+                    serde_json::json!({ "n": 1 }),
+                ),
+            )
+            .unwrap();
+        assert!(matches!(stored, crate::event::AppendOutcome::Stored(_)));
+
+        assert_eq!(
+            migrate(&mut conn, MIGRATIONS).unwrap(),
+            MigrateOutcome::Migrated { from: 1, to: 2 }
+        );
+        assert_eq!(schema_version(&conn).unwrap(), 2);
+        assert!(tables(&conn).contains(&"slots".to_owned()));
+        assert_eq!(migrated_versions(&conn), [1, 2]);
+        let kinds: Vec<String> = conn
+            .prepare("SELECT kind FROM events ORDER BY sequence, ordinal")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            kinds,
+            ["ledger.migrated", "before.upgrade", "ledger.migrated"]
+        );
+    }
+
+    #[test]
     fn a_failed_migration_leaves_the_database_unchanged() {
         let dir = tempfile::tempdir().unwrap();
         let mut conn = Connection::open(dir.path().join("ledger.db")).unwrap();
         let mut migrations = MIGRATIONS.to_vec();
         migrations.push(super::Migration {
-            version: 2,
+            version: 3,
             sql: "CREATE TABLE half (y);\nTHIS IS NOT SQL;",
         });
 
         assert!(migrate(&mut conn, &migrations).is_err());
-        // Still version 1, with nothing of the failed step.
-        assert_eq!(schema_version(&conn).unwrap(), 1);
+        // Still version 2, with nothing of the failed step.
+        assert_eq!(schema_version(&conn).unwrap(), 2);
         assert!(!tables(&conn).contains(&"half".to_owned()));
-        assert_eq!(migrated_versions(&conn), [1]);
+        assert_eq!(migrated_versions(&conn), [1, 2]);
 
         // The same database migrates once the step is fixed.
         migrations.pop();
         migrations.push(super::Migration {
-            version: 2,
+            version: 3,
             sql: "CREATE TABLE half (y);",
         });
         assert_eq!(
             migrate(&mut conn, &migrations).unwrap(),
-            MigrateOutcome::Migrated { from: 1, to: 2 }
+            MigrateOutcome::Migrated { from: 2, to: 3 }
         );
-        assert_eq!(schema_version(&conn).unwrap(), 2);
+        assert_eq!(schema_version(&conn).unwrap(), 3);
         assert!(tables(&conn).contains(&"half".to_owned()));
-        assert_eq!(migrated_versions(&conn), [1, 2]);
+        assert_eq!(migrated_versions(&conn), [1, 2, 3]);
         assert_eq!(
             migrate(&mut conn, &migrations).unwrap(),
             MigrateOutcome::UpToDate

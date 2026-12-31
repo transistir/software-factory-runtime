@@ -105,6 +105,8 @@ struct Document {
     strong_build: Option<Build>,
     #[serde(default)]
     evaluation: Evaluation,
+    #[serde(default)]
+    nodes: Nodes,
 }
 
 /// Which of the policy's builders a run uses. The owner picks by hand; choosing one from
@@ -225,6 +227,41 @@ fn default_runs_per_day() -> u32 {
     20
 }
 
+/// Capacity the factory leaves free on a node (part 20): CPU cores kept for the host,
+/// memory kept in GiB and disk kept in GiB. The `[nodes]` section is optional and every
+/// field falls back to its default.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Nodes {
+    #[serde(default = "default_keep_cpu")]
+    pub keep_cpu: u64,
+    #[serde(default = "default_keep_memory_gb")]
+    pub keep_memory_gb: u64,
+    #[serde(default = "default_keep_disk_gb")]
+    pub keep_disk_gb: u64,
+}
+
+impl Default for Nodes {
+    fn default() -> Self {
+        Self {
+            keep_cpu: default_keep_cpu(),
+            keep_memory_gb: default_keep_memory_gb(),
+            keep_disk_gb: default_keep_disk_gb(),
+        }
+    }
+}
+
+fn default_keep_cpu() -> u64 {
+    1
+}
+
+fn default_keep_memory_gb() -> u64 {
+    3
+}
+
+fn default_keep_disk_gb() -> u64 {
+    20
+}
+
 /// One validated version of the policy file.
 #[derive(Debug, Clone)]
 pub struct Policy {
@@ -236,6 +273,7 @@ pub struct Policy {
     /// The stronger one, for work the default one is not good enough for.
     pub strong_build: Option<Build>,
     pub evaluation: Evaluation,
+    pub nodes: Nodes,
 }
 
 impl Policy {
@@ -260,6 +298,7 @@ impl Policy {
             build: doc.build,
             strong_build: doc.strong_build,
             evaluation: doc.evaluation,
+            nodes: doc.nodes,
         })
     }
 

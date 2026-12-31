@@ -31,6 +31,8 @@ pub mod kind {
     pub const INTENT_CANCELLED: &str = "intent.cancelled";
     /// A question put to the owner, waiting for an answer (see `human_decision`).
     pub const HUMAN_DECISION_REQUESTED: &str = "human_decision.requested";
+    pub const SLOT_RESERVED: &str = "slot.reserved";
+    pub const SLOT_RELEASED: &str = "slot.released";
 }
 
 /// Who or what caused an event. Part 11 names rule, model and person.
