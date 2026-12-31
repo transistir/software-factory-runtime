@@ -246,3 +246,32 @@ fn agent_instructions_are_protected() {
     .to_vec();
     assert_eq!(policy.protected_hits(REPO, &changed), changed);
 }
+
+/// The check runs before every effect and on every idle turn; the ledger keeps what changed.
+#[test]
+fn a_check_is_recorded_when_it_differs_from_the_last_one() {
+    let mut w = world();
+    w.confirm_all();
+    let recorded = |w: &World| {
+        let all = ledger::EventFilter::kind(eligibility::ELIGIBILITY_CHECKED);
+        let events = w.ledger.events(all).unwrap();
+        events
+            .iter()
+            .map(|e| e.payload["eligible"].as_bool().unwrap())
+            .collect::<Vec<_>>()
+    };
+    for _ in 0..3 {
+        assert_eq!(w.check(), vec![]);
+    }
+    assert_eq!(recorded(&w), [true]);
+    w.observed.default_token_read_only = false;
+    assert_eq!(checks(&w.check()), ["token"]);
+    assert_eq!(checks(&w.check()), ["token"]);
+    assert_eq!(recorded(&w), [true, false]);
+    w.observed.default_token_read_only = true;
+    assert_eq!(w.check(), vec![]);
+    assert_eq!(recorded(&w), [true, false, true]);
+    w.policy.version += 1;
+    assert_eq!(w.check(), vec![]);
+    assert_eq!(recorded(&w), [true, false, true, true]);
+}

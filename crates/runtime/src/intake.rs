@@ -99,7 +99,8 @@ pub fn again(ledger: &mut Ledger, policy: &Policy, issue: &RawIssue) -> Result<V
     Ok(item)
 }
 
-/// Writes the work item, or `intake.duplicate` when its key is already in the ledger.
+/// Writes the work item, or, when its key is already in the ledger, `intake.duplicate` if it
+/// differs from the last one written for the issue.
 pub fn record(
     ledger: &mut Ledger,
     policy: &Policy,
@@ -129,10 +130,20 @@ pub fn record(
             (CREATED, item.clone(), Outcome::Created(item))
         }
     };
-    let mut event = NewEvent::new(kind, Actor::system("intake"), payload);
-    event.issue = Some(key);
-    event.policy_version = policy.version_label();
-    ledger.append(vec![event])?;
+    let version = policy.version_label();
+    // Every poll sees every taken issue again; only news of one is kept.
+    let said = kind == DUPLICATE
+        && ledger
+            .events(EventFilter::issue(key.clone()))?
+            .iter()
+            .rfind(|e| e.kind == DUPLICATE)
+            .is_some_and(|e| e.payload == payload && e.policy_version == version);
+    if !said {
+        let mut event = NewEvent::new(kind, Actor::system("intake"), payload);
+        event.issue = Some(key);
+        event.policy_version = version;
+        ledger.append(vec![event])?;
+    }
     Ok(outcome)
 }
 
