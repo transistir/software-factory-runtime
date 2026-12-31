@@ -1,0 +1,21 @@
+[package]
+name = "factory-github-app"
+description = "The factory's own GitHub account: a GitHub App and its short-lived tokens (part 17; docs/stack.md)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "github_app"
+
+# The three crates below ureq are the ones it already brings: no new third-party code.
+[dependencies]
+serde_json.workspace = true
+ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
+base64 = "0.23"
+rustls-pki-types = { version = "1", features = ["std"] }
+
+[dev-dependencies]
+tempfile.workspace = true

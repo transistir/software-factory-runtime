@@ -11,6 +11,7 @@ use adapters::harness::{self, Attempt, Outcome};
 use broker::server::Upstream;
 use effects::git::ForkPush;
 use effects::github::{OpenPr, Rest, description};
+use github_app::Credential;
 use ledger::{Actor, Bindings, DecisionContext, IntentKind, Ledger, NewEvent, SendReport};
 use policy::profile::Profile;
 use policy::{Builder, Policy};
@@ -104,8 +105,8 @@ pub struct Outside<'a> {
     pub model: Arc<dyn Upstream>,
     /// The model provider's credential, held by the broker only.
     pub model_credential: String,
-    /// A token for pushes to the fork, or `None` for a local fork.
-    pub push_token: Option<String>,
+    /// What signs in for pushes to the fork, or `None` for a local fork.
+    pub push_token: Option<Credential>,
 }
 
 /// Why a change was rejected. A pull request is public, and the builder can choose a file's
@@ -1982,7 +1983,9 @@ fn cycle(
     }
 }
 
-/// Records the owner's hand merge of the PR, read from GitHub. Returns whether it merged.
+/// Records the merge of the PR and who GitHub says did it. Returns whether it merged. An app
+/// is no person, so what one merged was not merged by hand. A person's login says only whose
+/// account it was: the owner's own agents use it too.
 pub fn record_merge(
     ledger: &mut Ledger,
     policy: &Policy,
@@ -1998,11 +2001,15 @@ pub fn record_merge(
         return Ok(false);
     }
     let by = body["merged_by"]["login"].as_str().unwrap_or("unknown");
+    let by_hand = body["merged_by"]["type"] == "User";
     let mut event = NewEvent::new(
         "merge.recorded",
-        Actor::person(by),
+        match by_hand {
+            true => Actor::person(by),
+            false => Actor::system(by),
+        },
         json!({
-            "repo": repo, "pr": pr, "merge_commit": body["merge_commit_sha"], "merged_at": body["merged_at"], "by_hand": true,
+            "repo": repo, "pr": pr, "merge_commit": body["merge_commit_sha"], "merged_at": body["merged_at"], "by_hand": by_hand,
         }),
     );
     event.issue = Some(issue.to_owned());

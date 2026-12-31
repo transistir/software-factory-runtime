@@ -5,6 +5,7 @@
 
 use std::time::Duration;
 
+use github_app::Credential;
 use runtime::intake::RawIssue;
 use serde_json::Value;
 
@@ -20,20 +21,20 @@ pub trait Get {
 /// How long one call may take. A stalled connection would otherwise hold the ledger for ever.
 const TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The REST API with a token (the factory's GitHub App or a fine-grained token).
+/// The REST API as the factory's GitHub App or with a fine-grained token.
 pub struct Api {
     agent: ureq::Agent,
-    token: String,
+    credential: Credential,
 }
 
 impl Api {
-    pub fn new(token: impl Into<String>) -> Self {
+    pub fn new(credential: impl Into<Credential>) -> Self {
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(TIMEOUT))
             .build();
         Self {
             agent: config.into(),
-            token: token.into(),
+            credential: credential.into(),
         }
     }
 }
@@ -43,7 +44,10 @@ impl Get for Api {
         self.agent
             .get(format!("https://api.github.com{path}"))
             .header("accept", "application/vnd.github+json")
-            .header("authorization", format!("Bearer {}", self.token))
+            .header(
+                "authorization",
+                format!("Bearer {}", self.credential.token()?),
+            )
             .header("user-agent", "factory")
             .call()
             .map_err(|e| e.to_string())?
@@ -55,7 +59,10 @@ impl Get for Api {
     fn graphql(&self, query: &str, variables: Value) -> Result<Value, String> {
         self.agent
             .post("https://api.github.com/graphql")
-            .header("authorization", format!("Bearer {}", self.token))
+            .header(
+                "authorization",
+                format!("Bearer {}", self.credential.token()?),
+            )
             .header("user-agent", "factory")
             .send_json(serde_json::json!({ "query": query, "variables": variables }))
             .map_err(|e| e.to_string())?

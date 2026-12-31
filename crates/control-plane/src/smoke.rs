@@ -18,6 +18,7 @@ use std::time::Duration;
 use adapters::harness::{self, Attempt, Outcome};
 use broker::server::{self, Upstream};
 use broker::{Audit, Broker, Refusal};
+use github_app::Credential;
 use ledger::{Ledger, LedgerError};
 use policy::role::Role;
 use policy::{Build, Builder, Policy};
@@ -151,7 +152,7 @@ pub(crate) fn start_broker(
         run: run.to_owned(),
         data_class: data_class.to_owned(),
         routes: vec![route],
-        registered_secrets: out.push_token.iter().cloned().collect(),
+        registered_secrets: out.push_token.iter().filter_map(Credential::held).collect(),
     };
     let metered = Arc::new(Metered::new(
         out.model.clone(),

@@ -1,7 +1,8 @@
 # Config for `factory run`, `factory confirm`, `factory merged` and `factory replay`.
 # Relative paths are relative to this file. Credentials are never in this file; they
-# come from the environment: FACTORY_GITHUB_TOKEN, FACTORY_FORK_TOKEN, OPENROUTER_API_KEY,
-# and OPENCODE_GO_API_KEY for `--builder strong`.
+# come from the environment: OPENROUTER_API_KEY, OPENCODE_GO_API_KEY for `--builder strong`,
+# and for GitHub either the factory's own account (FACTORY_GITHUB_APP_ID and
+# FACTORY_GITHUB_APP_KEY_FILE) or two tokens (FACTORY_GITHUB_TOKEN and FACTORY_FORK_TOKEN).
 ledger = "/var/lib/factory/ledger.db"
 policy = "../../policy/factory.toml"
 profile = "profile.toml"

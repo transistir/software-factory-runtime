@@ -16,6 +16,7 @@ factory-adapters = { path = "../adapters" }
 factory-broker = { path = "../broker" }
 factory-control-plane = { path = "../control-plane" }
 factory-effects = { path = "../effects" }
+factory-github-app = { path = "../github-app" }
 factory-ledger = { path = "../ledger" }
 factory-policy = { path = "../policy" }
 factory-runtime = { path = "../runtime" }

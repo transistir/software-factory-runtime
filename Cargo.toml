@@ -4,7 +4,7 @@
 # thiserror, uuid, time, clap, and tempfile for tests (see [workspace.dependencies]).
 [workspace]
 resolver = "3"
-members = ["crates/ledger", "crates/policy", "crates/runtime", "crates/broker", "crates/adapters", "crates/sandbox", "crates/verifier", "crates/effects", "crates/control-plane", "crates/factory-cli"]
+members = ["crates/ledger", "crates/policy", "crates/runtime", "crates/broker", "crates/adapters", "crates/sandbox", "crates/verifier", "crates/github-app", "crates/effects", "crates/control-plane", "crates/factory-cli"]
 
 [workspace.package]
 version = "0.1.0"
