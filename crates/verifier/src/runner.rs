@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -72,6 +72,24 @@ impl Plan {
         })
     }
 
+    /// [`Plan::shell_line`] for the named test files only.
+    pub fn shell_line_for(&self, files: &[String]) -> Result<String, String> {
+        let mut line = self.shell_line();
+        for file in files {
+            // The candidate chose the name. Only a plain path in the tree is taken; it is
+            // given as an absolute one, which no runner reads as an option, and quoted, so
+            // the shell reads nothing in it.
+            let plain = !file.is_empty()
+                && !file.contains('\0')
+                && file.split('/').all(|part| !matches!(part, "" | "." | ".."));
+            if !plain {
+                return Err(format!("{file:?}: not a plain relative path"));
+            }
+            line.push_str(&format!(" '/work/{}'", file.replace('\'', r"'\''")));
+        }
+        Ok(line)
+    }
+
     /// The shell line the sandbox runs, as root: the pinned command with the JSON
     /// reporter writing to [`REPORT_IN`], and every test worker forked and loading
     /// [`DROP_IN`] first. The exit code is the runner's.
@@ -116,7 +134,7 @@ pub fn toolchain_hash(root: &Path, files: &[String]) -> std::io::Result<String> 
     Ok(format!("{:x}", hash.finalize()))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", content = "detail", rename_all = "snake_case")]
 pub enum TestStatus {
     Passed,

@@ -19,10 +19,12 @@ use runtime::evaluation;
 use runtime::intake::{self, Outcome as Intake, RawIssue};
 use runtime::permit::{self, Live, Proposal};
 use serde_json::{Value, json};
+use time::OffsetDateTime;
 use uuid::Uuid;
 use verifier::runner::Plan;
 use verifier::{gate, proof, run as vrun};
 
+use crate::base_report;
 use crate::selection::{Action, Selection, select};
 
 /// Where things are, for one host.
@@ -1116,6 +1118,41 @@ fn next_issue<'a>(
     Ok(held.first().copied())
 }
 
+/// The test files the proof run needs: those that hold one of the new tests.
+fn proof_files(test_files: &[String], repro: &[String]) -> Vec<String> {
+    test_files
+        .iter()
+        .filter(|f| repro.iter().any(|id| id.starts_with(&format!("{f}::"))))
+        .cloned()
+        .collect()
+}
+
+/// Runs one of the verifier's suites, and records when it started and ended: how long each
+/// takes is part of the run's evidence.
+fn timed<T>(
+    ledger: &mut Ledger,
+    issue_key: &str,
+    run: &str,
+    tree: &str,
+    suite: impl FnOnce() -> T,
+) -> Result<T, WalkError> {
+    let note = |ledger: &mut Ledger, kind: &str, payload: Value| {
+        let mut event = NewEvent::new(kind, Actor::system("walk"), payload);
+        event.issue = Some(issue_key.to_owned());
+        ledger.append(vec![event]).map(drop)
+    };
+    note(ledger, "suite.started", json!({ "run": run, "tree": tree }))?;
+    let began = std::time::Instant::now();
+    let ran = suite();
+    let seconds = began.elapsed().as_secs();
+    note(
+        ledger,
+        "suite.finished",
+        json!({ "run": run, "tree": tree, "seconds": seconds }),
+    )?;
+    Ok(ran)
+}
+
 /// Whether a changed file is a test the runner collects.
 fn is_test(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
@@ -1405,25 +1442,55 @@ pub(crate) fn build_and_verify(
             cfg.disk,
         )
     };
-    // Check the base before paying for a build. Keep its report for the verifier's gate.
-    std::fs::create_dir_all(&base_tree).map_err(step("verifier tree"))?;
-    tree(&git_dir, &base_tree, &base)?;
-    if let Err(why) = furnish(
-        cfg,
-        &git_dir,
-        &deps,
-        &base_tree,
-        &base,
-        &format!("{run}-base"),
-        profile.commands.get("prepare"),
-    )? {
-        return Ok(Err(base_failed(why)));
-    }
-    // Install and prepare may have crossed midnight.
-    build.check_retention()?;
-    let on_base = match base_step("test", go(&base_tree, "verify-base"))? {
-        Ok(report) => report,
-        Err(why) => return Ok(Err(base_failed(why))),
+    // Check the base before paying for a build. Keep its report for the verifier's gate. A
+    // recent GREEN report of the same base, image and commands is that check already.
+    let report_key = base_report::key(cfg, profile, &plan, &base);
+    let reused = base_report::reuse(
+        ledger,
+        &cfg.run_dir,
+        repo,
+        &report_key,
+        &plan,
+        OffsetDateTime::now_utc(),
+    )?;
+    let base_reused = reused.is_some();
+    let on_base = match reused {
+        Some(kept) => {
+            let mut event = NewEvent::new(
+                "base.reused",
+                Actor::system("walk"),
+                json!({ "run": run, "from": kept.from, "commit": base }),
+            );
+            event.issue = Some(issue_key.clone());
+            ledger.append(vec![event])?;
+            // Install and prepare may have crossed midnight.
+            build.check_retention()?;
+            Some(kept.report)
+        }
+        None => {
+            std::fs::create_dir_all(&base_tree).map_err(step("verifier tree"))?;
+            tree(&git_dir, &base_tree, &base)?;
+            if let Err(why) = furnish(
+                cfg,
+                &git_dir,
+                &deps,
+                &base_tree,
+                &base,
+                &format!("{run}-base"),
+                profile.commands.get("prepare"),
+            )? {
+                return Ok(Err(base_failed(why)));
+            }
+            // Install and prepare may have crossed midnight.
+            build.check_retention()?;
+            let ran = timed(ledger, &issue_key, &run, "base", || {
+                go(&base_tree, "verify-base")
+            })?;
+            match base_step("test", ran)? {
+                Ok(report) => report,
+                Err(why) => return Ok(Err(base_failed(why))),
+            }
+        }
     };
     match gate::suite(&plan, on_base.as_ref()) {
         gate::Gate::Green => {}
@@ -1439,6 +1506,9 @@ pub(crate) fn build_and_verify(
                 why,
             ))));
         }
+    }
+    if !base_reused && let Some(report) = &on_base {
+        base_report::keep(ledger, &cfg.run_dir, repo, &report_key, &run, &plan, report)?;
     }
     crate::pass::midwalk::look(ledger, job);
     let free = sandbox::free_disk(&run_dir).map_err(step("free disk"))?;
@@ -1714,9 +1784,12 @@ pub(crate) fn build_and_verify(
             return Ok(Err(Walked::Rejected(why.in_tree(name))));
         }
     }
-    let on_cand = go(&cand_tree, "verify-candidate").map_err(step("verify candidate"))?;
+    // The candidate's own tree always gets the whole suite.
+    let on_cand = timed(ledger, &issue_key, &run, "candidate", || {
+        go(&cand_tree, "verify-candidate")
+    })?
+    .map_err(step("verify candidate"))?;
     crate::pass::midwalk::look(ledger, job);
-    let on_proof = go(&proof_tree, "verify-proof").map_err(step("verify proof"))?;
     let repro: Vec<String> = on_cand
         .as_ref()
         .map(|r| {
@@ -1732,8 +1805,33 @@ pub(crate) fn build_and_verify(
                 .collect()
         })
         .unwrap_or_default();
+    // The proof reads only the new tests from its run, so only their files are run.
+    let files = proof_files(&test_files, &repro);
+    let on_proof = if files.is_empty() {
+        // No new test, so no proof whatever a run would say: the base's report stands in.
+        on_base.clone()
+    } else {
+        timed(ledger, &issue_key, &run, "proof", || {
+            vrun::run_files(
+                &plan,
+                &files,
+                &proof_tree,
+                &format!("{run}-verify-proof"),
+                &cfg.image,
+                cfg.verify_timeout,
+                cfg.require_rootless,
+                cfg.disk,
+            )
+        })?
+        .map_err(step("verify proof"))?
+    };
     let gate = gate::gate(&plan, on_base.as_ref(), on_cand.as_ref());
     let proof = proof::proof(&plan, on_proof.as_ref(), on_cand.as_ref(), &repro);
+    // A kept report may be what is wrong, for example when a test has started to depend on
+    // the date since: the next walk tests the base again.
+    if base_reused && gate != gate::Gate::Green {
+        base_report::forget(ledger, repo)?;
+    }
     let accepted = decide(
         ledger,
         policy,
@@ -2135,6 +2233,16 @@ pub fn record_merge(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The proof reads only the new tests from its run, so only their files are run.
+    #[test]
+    fn the_proof_runs_only_the_files_of_the_new_tests() {
+        let changed = ["a.test.ts", "b.test.ts", "c.test.ts"].map(String::from);
+        let repro = ["a.test.ts::new", "c.test.ts::x::y", "c.test.ts::z"].map(String::from);
+        assert_eq!(proof_files(&changed, &repro), ["a.test.ts", "c.test.ts"]);
+        // With no new test there is nothing to run, which must not mean the whole suite.
+        assert!(proof_files(&changed, &[]).is_empty());
+    }
 
     /// A verifier tree is the commit's files plus the dependencies kept from the base.
     /// Nothing the worker did to the checkout, its node_modules included, reaches it.
