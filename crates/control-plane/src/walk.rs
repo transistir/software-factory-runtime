@@ -20,6 +20,7 @@ use runtime::evaluation;
 use runtime::intake::{self, Outcome as Intake, RawIssue};
 use runtime::permit::{self, Live, Proposal};
 use serde_json::{Value, json};
+use uuid::Uuid;
 use verifier::runner::Plan;
 use verifier::{gate, proof, run as vrun};
 
@@ -54,6 +55,10 @@ pub struct Config {
     pub builder: Builder,
     /// The free-model source's report, for a policy with `[build.source]`.
     pub free_models: Option<PathBuf>,
+    /// The capacity this host offers all factory runs, already net of what the host keeps.
+    /// `None` measures the host with [`sandbox::host`]; tests set a fixed value so they do
+    /// not depend on the machine.
+    pub offer: Option<ledger::Amount>,
 }
 
 #[cfg(test)]
@@ -83,6 +88,12 @@ impl Config {
             roles_dir: run_dir.into(),
             builder: Builder::Default,
             free_models: None,
+            // Far more than any run asks for, so unit tests do not depend on the host.
+            offer: Some(ledger::Amount {
+                cpu_milli: 64_000,
+                memory: 256 << 30,
+                disk: 1024 << 30,
+            }),
         }
     }
 }
@@ -161,7 +172,9 @@ pub enum Walked {
     Ineligible(Vec<String>),
     /// The builder entry has no passing smoke run; `factory smoke` runs one.
     NeedsSmoke(String),
-    /// No free model can build now. No issue was taken in, so the next run tries again.
+    /// The walk waits without taking the issue in: no free model can build now, or the host
+    /// has no room to reserve the whole run. No attempt is counted and no model is called;
+    /// the next run tries again.
     Waiting(String),
     /// The base could not be verified before the build.
     BaseFailed(Base, Reason),
@@ -733,6 +746,13 @@ struct Run {
     dir: PathBuf,
 }
 
+/// What a cycle leaves for its caller to finish: the run it started (if any) and the
+/// capacity slot it holds (if any). The slot is released on every way out.
+struct Progress {
+    run: Option<Run>,
+    slot: Option<Uuid>,
+}
+
 /// One decision cycle. Walks the first new labelled issue as far as it can go, or, with
 /// `retry`, the issue of that number again from the start. However it ends, the ledger
 /// says where it stopped, and the run directory keeps its evidence without the
@@ -762,9 +782,29 @@ pub(crate) fn walk_for(
     retry: Option<u64>,
     asked: Option<String>,
 ) -> Result<Walked, WalkError> {
-    let mut run = None;
+    let mut state = Progress {
+        run: None,
+        slot: None,
+    };
     let wanted = (retry, asked.as_deref());
-    let result = cycle(ledger, policy, profile, cfg, out, wanted, &mut run);
+    let result = cycle(ledger, policy, profile, cfg, out, wanted, &mut state);
+    let Progress { run, slot } = state;
+
+    // First, so a full disk has room again when the ledger is written.
+    if let Some(run) = &run
+        && run.dir.is_dir()
+        && let Err(e) = sandbox::tidy(&run.name, &cfg.image, &run.dir)
+    {
+        eprintln!("factory: could not tidy {}: {e}", run.dir.display());
+    }
+
+    // Every end of a walk gives the slot back, even a wait that took no run in. This is
+    // after tidy and before `walk.stopped`, so the ledger order is reserved, released,
+    // stopped. A release error is printed; the next reserve cleans the slot up.
+    if let Some(id) = slot {
+        crate::slots::release(ledger, policy, id, "the run ended");
+    }
+
     if let Some(run) = run {
         let retention_expired = matches!(result, Err(WalkError::RetentionExpired(_)));
         let stopped = match &result {
@@ -794,12 +834,6 @@ pub(crate) fn walk_for(
             event.policy_version = policy.version_label();
             vec![event]
         };
-        // First, so a full disk has room again when the ledger is written.
-        if run.dir.is_dir()
-            && let Err(e) = sandbox::tidy(&run.name, &cfg.image, &run.dir)
-        {
-            eprintln!("factory: could not tidy {}: {e}", run.dir.display());
-        }
         // The ledger refuses text that looks like a credential. The reason may quote a
         // tool's output, so a refusal must not hide how the walk ended.
         if ledger.append(event(&stopped)).is_err() {
@@ -1630,7 +1664,7 @@ fn cycle(
     cfg: &Config,
     out: &Outside<'_>,
     (retry, asked): (Option<u64>, Option<&str>),
-    started: &mut Option<Run>,
+    state: &mut Progress,
 ) -> Result<Walked, WalkError> {
     let repo = profile.repo.as_str();
     let build = crate::smoke::chosen(policy, cfg)?;
@@ -1703,11 +1737,47 @@ fn cycle(
         let facts = intake::facts(&intake::item(policy, issue));
         crate::rules(policy, &json!({ "stage": "route", "facts": facts })).action == "build"
     };
-    let chosen = match build.source {
-        Some(_) => next_issue(ledger, &poll, retry)?.cloned(),
-        None => None,
+    // With a model source, or on a retry, the issue is the one selection or the retry names.
+    // Without either, the intake loop below takes the first issue with no attempt yet, so
+    // choose that same one here, before intake, to reserve its slot.
+    let chosen = if build.source.is_some() || retry.is_some() {
+        next_issue(ledger, &poll, retry)?.cloned()
+    } else {
+        let mut first = None;
+        for issue in &poll.issues {
+            if intake::attempts(ledger, &intake::dedupe_key(issue))? == 0 {
+                first = Some(issue.clone());
+                break;
+            }
+        }
+        first
     };
+
+    // Reserve the whole run before any model call, smoke run or intake. A wait here takes
+    // nothing in and counts no attempt. Under a model source, security work is left to the
+    // selection block, which handles it without a build slot.
     if let Some(issue) = &chosen
+        && would_build(issue)
+        && (build.source.is_none() || crate::selection::security(issue) == Some(false))
+    {
+        let nth = intake::attempts(ledger, &intake::dedupe_key(issue))? + 1;
+        let branch = branch_of(issue.number, nth);
+        match crate::slots::reserve(
+            ledger,
+            policy,
+            cfg,
+            repo,
+            branch.trim_start_matches("factory/"),
+        )? {
+            Ok(id) => state.slot = Some(id),
+            Err(waiting) => return Ok(waiting),
+        }
+    }
+
+    // Selection of a free model exists only for a policy that names a model source. `chosen`
+    // is now also set without one, so gate the block on the source explicitly.
+    if build.source.is_some()
+        && let Some(issue) = &chosen
         && (would_build(issue) || crate::selection::security(issue) != Some(false))
     {
         let model = out.model.as_ref();
@@ -1768,7 +1838,7 @@ fn cycle(
         }
     } else {
         for issue in &poll.issues {
-            // With a source, exactly the issue the model was selected for.
+            // Exactly the issue the slot, and with a source the model, was taken for.
             if chosen.as_ref().is_some_and(|c| c.number != issue.number) {
                 continue;
             }
@@ -1786,7 +1856,7 @@ fn cycle(
     let branch = branch_of(number, intake::attempts(ledger, &issue_key)?);
     let run = branch.trim_start_matches("factory/").to_owned();
     let run_dir = cfg.run_dir.join(&run);
-    *started = Some(Run {
+    state.run = Some(Run {
         issue_key: issue_key.clone(),
         name: run.clone(),
         dir: run_dir.clone(),
@@ -1805,6 +1875,11 @@ fn cycle(
     let Some((build, entry)) = builder else {
         return Err(WalkError::Step("no builder was selected".into()));
     };
+    // Every path that reaches a model or a sandbox must hold a reservation. The reserve step
+    // waits instead of getting here when the host has no room, so this guards a missed path.
+    if state.slot.is_none() {
+        return Err(WalkError::Step("no slot was reserved".into()));
+    }
 
     let job = Job {
         policy,

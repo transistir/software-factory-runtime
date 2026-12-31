@@ -466,6 +466,7 @@ dependencies = [
 name = "factory-policy"
 version = "0.1.0"
 dependencies = [
+ "factory-ledger",
  "jsonschema",
  "serde",
  "serde_json",

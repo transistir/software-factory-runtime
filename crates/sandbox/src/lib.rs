@@ -8,7 +8,7 @@
 //! The forwarder starts as root and relays `127.0.0.1:<port>` to the broker socket;
 //! then the command runs as the worker's user, which cannot signal or replace it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -257,13 +257,19 @@ pub fn image_id(image: &str) -> Result<String, SandboxError> {
     }
 }
 
+/// Whether the `SecurityOptions` of `docker info` name the `rootless` option, as in
+/// `["name=seccomp,profile=builtin","name=rootless","name=cgroupns"]`.
+fn is_rootless(info: &str) -> bool {
+    info.contains("rootless")
+}
+
 /// Whether the daemon runs rootless (`docker info` security options).
 pub fn rootless() -> Result<bool, SandboxError> {
     let out = Command::new("docker")
         .args(["info", "--format", "{{json .SecurityOptions}}"])
         .output()
         .map_err(|e| SandboxError::Runtime(e.to_string()))?;
-    Ok(String::from_utf8_lossy(&out.stdout).contains("rootless"))
+    Ok(is_rootless(&String::from_utf8_lossy(&out.stdout)))
 }
 
 /// The free space a run with this allowance needs before it is started: what [`run`] asks
@@ -278,6 +284,74 @@ pub fn free_disk(dir: &std::path::Path) -> Result<u64, SandboxError> {
     let at = rustix::fs::statvfs(dir)
         .map_err(|e| SandboxError::Runtime(format!("free disk at {}: {e}", dir.display())))?;
     Ok(at.f_bavail.saturating_mul(at.f_frsize))
+}
+
+/// What this host can offer the factory right now. Memory and disk are in bytes; CPU is
+/// in thousandths of a core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Host {
+    pub cpu_milli: u64,
+    pub memory_total: u64,
+    pub memory_available: u64,
+    pub disk_free: u64,
+}
+
+/// Reads the host's CPU count, memory and the free disk at `dir` (or its nearest existing
+/// parent). A host value that cannot be read is an error, never an unlimited default.
+pub fn host(dir: &Path) -> Result<Host, SandboxError> {
+    let cpu_milli = std::thread::available_parallelism()
+        .map(|cores| cores.get() as u64 * 1000)
+        .map_err(|e| SandboxError::Runtime(format!("count CPUs: {e}")))?;
+    let meminfo = std::fs::read_to_string("/proc/meminfo")
+        .map_err(|e| SandboxError::Runtime(format!("read /proc/meminfo: {e}")))?;
+    let (memory_total, memory_available) = parse_meminfo(&meminfo).ok_or_else(|| {
+        SandboxError::Runtime("/proc/meminfo is missing MemTotal or MemAvailable".to_owned())
+    })?;
+    // The runs directory may not exist yet; stat the nearest ancestor that does.
+    let mut at = dir.to_path_buf();
+    while !at.exists() {
+        if !at.pop() {
+            at = PathBuf::from(".");
+            break;
+        }
+    }
+    let disk_free = free_disk(&at)?;
+    Ok(Host {
+        cpu_milli,
+        memory_total,
+        memory_available,
+        disk_free,
+    })
+}
+
+/// Parses `MemTotal` and `MemAvailable` from `/proc/meminfo` text. Both are reported in
+/// kB and returned in bytes (kB * 1024). `None` when either line is missing.
+fn parse_meminfo(text: &str) -> Option<(u64, u64)> {
+    let mut total = None;
+    let mut available = None;
+    for line in text.lines() {
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        if key != "MemTotal" && key != "MemAvailable" {
+            continue;
+        }
+        let Some(kb) = rest
+            .split_whitespace()
+            .next()
+            .and_then(|value| value.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        let bytes = kb * 1024;
+        match key {
+            "MemTotal" => total = Some(bytes),
+            "MemAvailable" => available = Some(bytes),
+            _ => {}
+        }
+    }
+    Some((total?, available?))
 }
 
 /// Reads a stream to its end and keeps the first `keep` bytes, so a command that prints
@@ -571,7 +645,49 @@ pub fn teardown(run: &str, workdir: &std::path::Path) {
 
 #[cfg(test)]
 mod tests {
-    use super::{SandboxError, capture, end_containers};
+    use super::{SandboxError, capture, end_containers, is_rootless, parse_meminfo};
+
+    /// A rootless daemon lists the `rootless` security option; a rootful one does not.
+    /// Output that cannot be read is answered as rootful.
+    #[test]
+    fn rootless_is_read_from_the_security_options() {
+        let rootless = r#"["name=seccomp,profile=builtin","name=rootless","name=cgroupns"]"#;
+        assert!(is_rootless(rootless));
+        let rootless_apparmor =
+            r#"["name=apparmor","name=seccomp,profile=builtin","name=rootless","name=cgroupns"]"#;
+        assert!(is_rootless(rootless_apparmor));
+
+        let rootful = r#"["name=seccomp,profile=builtin","name=cgroupns"]"#;
+        assert!(!is_rootless(rootful));
+        let rootful_plain = "[name=apparmor name=seccomp,profile=default name=cgroupns]";
+        assert!(!is_rootless(rootful_plain));
+
+        // Malformed: an empty answer, a daemon connection error and a truncated
+        // JSON array. None contains the rootless option, so the launch is refused.
+        for malformed in [
+            "",
+            "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?",
+            r#"["name=seccomp,profile=builtin","name=root"#,
+        ] {
+            assert!(!is_rootless(malformed), "{malformed:?}");
+        }
+    }
+
+    #[test]
+    fn meminfo_is_read() {
+        let sample = "\
+MemTotal:       16384000 kB
+MemFree:        10000000 kB
+MemAvailable:    7340032 kB
+HugePages_Total:       0
+";
+        assert_eq!(
+            parse_meminfo(sample),
+            Some((16_384_000 * 1024, 7_340_032 * 1024))
+        );
+        let missing = "MemTotal:       16384000 kB\nMemFree:        10000000 kB\n";
+        assert_eq!(parse_meminfo(missing), None);
+    }
 
     /// Only a container that is gone may be passed over.
     #[test]

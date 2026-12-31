@@ -88,6 +88,56 @@ fn isolation_is_asked_for_and_secrets_are_refused() {
     }
 }
 
+/// EX10: a rootful daemon is refused before any `docker run`. This test runs itself again
+/// in a process whose PATH starts with a fake `docker`, which answers `info` as a rootful
+/// daemon and records every call, so it needs no daemon.
+#[test]
+fn ex10_a_rootful_daemon_is_refused_before_any_docker_run() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const INSIDE: &str = "FACTORY_TEST_EX10_DIR";
+    if let Some(dir) = std::env::var_os(INSIDE) {
+        let s = spec(std::path::Path::new(&dir), "true");
+        let err = sandbox::run(&s, true).unwrap_err();
+        assert_eq!(err, SandboxError::NotRootless);
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("work")).unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let log = dir.path().join("docker-calls.log");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\n\
+         if [ \"$1\" = info ]; then echo '[\"name=seccomp,profile=builtin\",\"name=cgroupns\"]'; fi\n"
+    );
+    let docker = bin.join("docker");
+    std::fs::write(&docker, script).unwrap();
+    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut path = bin.into_os_string();
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "ex10_a_rootful_daemon_is_refused_before_any_docker_run",
+        ])
+        .env("PATH", path)
+        .env(INSIDE, dir.path())
+        .output()
+        .unwrap();
+    let printed = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{printed}");
+    assert!(printed.contains("1 passed"), "{printed}");
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        calls.lines().count() > 0 && calls.lines().all(|line| line.starts_with("info ")),
+        "only `docker info` may run before the refusal: {calls:?}"
+    );
+}
+
 #[derive(Default)]
 struct Fake {
     refused: Mutex<Vec<String>>,

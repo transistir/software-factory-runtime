@@ -15,7 +15,9 @@ use broker::{Outbound, Refusal};
 use control_plane::selection::{STAGE, Selection, SmokeEnd};
 use control_plane::{Config, Outside, Smoked, WalkError, Walked, replay, rules, walk};
 use effects::github::Rest;
-use ledger::{Actor, DecisionContext, EventFilter, Ledger, LedgerError, NewEvent};
+use ledger::{
+    Actor, Amount, DecisionContext, EventFilter, Ledger, LedgerError, NewEvent, NewReservation,
+};
 use policy::profile::Profile;
 use policy::role::Role;
 use policy::{Build, Builder, Policy};
@@ -218,6 +220,12 @@ impl World {
             roles_dir: roles,
             builder: Builder::Default,
             free_models: Some(dir.path().join("report.json")),
+            // Far more than any run asks for, so no test depends on the machine.
+            offer: Some(Amount {
+                cpu_milli: 64_000,
+                memory: 256 * GB,
+                disk: 1024 * GB,
+            }),
         };
         let world = Self {
             dir,
@@ -724,4 +732,121 @@ fn without_a_source_nothing_is_selected() {
     assert!(matches!(walked, Walked::NeedsSmoke(_)), "{walked:?}");
     assert!(provider.asked.lock().unwrap().is_empty());
     assert_eq!(w.count("decision.recorded"), 0);
+}
+
+const GB: u64 = 1 << 30;
+const BUILD: Amount = Amount {
+    cpu_milli: 500,
+    memory: 4 * GB,
+    disk: 4 * GB,
+};
+const VERIFY: Amount = Amount {
+    cpu_milli: 2000,
+    memory: 4 * GB,
+    disk: 6 * GB,
+};
+const ONE_RUN: Amount = Amount {
+    cpu_milli: 2000,
+    memory: 4 * GB,
+    disk: 10 * GB,
+};
+
+/// ND4: a run needs 10 GB of disk and only 9 GB is free. It waits before any model is
+/// called, and takes nothing in or spends anything.
+#[test]
+fn nd4_a_run_with_no_room_waits_and_calls_no_model() {
+    let mut w = World::new(&FOUR);
+    w.cfg.offer = Some(Amount {
+        disk: 9 * GB,
+        ..ONE_RUN
+    });
+    let provider = all();
+    let walked = w.walk(&provider, &LABELLED).unwrap();
+    assert!(
+        matches!(&walked, Walked::Waiting(why) if why.starts_with("no_room")),
+        "{walked:?}"
+    );
+    assert!(provider.asked.lock().unwrap().is_empty());
+    assert_eq!(w.count("evaluation.reserved"), 0);
+    assert_eq!(w.count("intake.created"), 0);
+    assert_eq!(w.count("walk.stopped"), 0);
+    assert!(w.ledger.open_reservations().unwrap().is_empty());
+}
+
+/// A reservation left by a run that died is released before the next run asks for room;
+/// without that the dead run would hold the whole machine forever.
+#[test]
+fn a_dead_runs_reservation_is_released_before_the_next_one() {
+    let mut w = World::new(&FOUR);
+    w.smoked(FOUR[0], true);
+    w.cfg.offer = Some(ONE_RUN);
+    let offers = [("lead".to_owned(), ONE_RUN)].into_iter().collect();
+    let dead_dir = w.cfg.run_dir.join("issue-0");
+    let version = w.policy.version_label();
+    let dead = w
+        .ledger
+        .transact(|tx| {
+            tx.reserve_run(
+                &NewReservation {
+                    repo: REPO.into(),
+                    run: "issue-0".into(),
+                    run_dir: dead_dir.display().to_string(),
+                    policy_version: version.clone(),
+                    build: ("lead".into(), BUILD),
+                    verify: ("lead".into(), VERIFY),
+                },
+                &offers,
+            )
+        })
+        .unwrap();
+    let walked = w.walk(&all(), &LABELLED);
+    assert!(
+        matches!(&walked, Err(e) if e.to_string().starts_with("run dir")),
+        "{walked:?}"
+    );
+    let released = w.ledger.events(EventFilter::kind("slot.released")).unwrap();
+    let event = released
+        .iter()
+        .find(|e| e.payload["reservation"] == dead.to_string())
+        .unwrap();
+    assert_eq!(event.payload["why"], "the factory stopped");
+    assert!(w.ledger.open_reservations().unwrap().is_empty());
+}
+
+/// Every way a walk ends releases its reservation: a wait before intake and a failure
+/// after it. The release comes before the walk
+/// records where it stopped.
+#[test]
+fn every_end_of_a_walk_releases_its_reservation() {
+    let mut w = World::new(&FOUR);
+    w.cfg.offer = Some(ONE_RUN);
+    let walked = w.walk(&unreadable(), &LABELLED).unwrap();
+    assert!(
+        matches!(&walked, Walked::Waiting(why) if why.starts_with("price_list_unreadable")),
+        "{walked:?}"
+    );
+    assert!(w.ledger.open_reservations().unwrap().is_empty());
+    assert_eq!((w.count("slot.reserved"), w.count("slot.released")), (1, 1));
+
+    w.smoked(FOUR[0], true);
+    let walked = w.walk(&all(), &LABELLED);
+    assert!(
+        matches!(&walked, Err(e) if e.to_string().starts_with("run dir")),
+        "{walked:?}"
+    );
+    assert!(w.ledger.open_reservations().unwrap().is_empty());
+    assert_eq!((w.count("slot.reserved"), w.count("slot.released")), (2, 2));
+    let events = w.ledger.events(EventFilter::all()).unwrap();
+    let released = events
+        .iter()
+        .rposition(|e| e.kind == "slot.released")
+        .unwrap();
+    let stopped = events
+        .iter()
+        .rposition(|e| e.kind == "walk.stopped")
+        .unwrap();
+    assert!(
+        released < stopped,
+        "the slot is released before walk.stopped"
+    );
 }

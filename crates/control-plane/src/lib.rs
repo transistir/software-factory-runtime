@@ -13,6 +13,7 @@ pub mod provider;
 mod recovery;
 pub mod rules;
 pub mod selection;
+mod slots;
 pub mod smoke;
 pub mod source;
 pub mod usage;

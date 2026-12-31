@@ -2302,6 +2302,47 @@ fn an_unpaid_round_cut_off_at_midnight_is_held_and_uses_no_limit_up() {
     assert_eq!(w.given.len(), TRIES + 2);
 }
 
+/// A round with no room waits for the disk and starts nothing: no run directory, no
+/// counted round.
+#[test]
+fn a_round_without_room_is_not_counted() {
+    const GB: u64 = 1 << 30;
+    let mut w = world();
+    w.can_build();
+    w.cfg.offer = Some(ledger::Amount {
+        cpu_milli: 2000,
+        memory: 4 * GB,
+        disk: 9 * GB,
+    });
+    let opened = w.opened();
+    let findings = [Finding {
+        about: "Comment by luandro".into(),
+        text: "Noon is wrong.".into(),
+    }];
+    let out = outside(&w.github);
+    let ended = round(
+        &mut w.ledger,
+        &w.policy,
+        &w.profile,
+        &w.cfg,
+        &out,
+        &opened,
+        &findings,
+    );
+    assert!(
+        matches!(&ended, Ok(Round::Stopped(Walked::Waiting(why))) if why.starts_with("no_room")),
+        "{ended:?}"
+    );
+    assert!(!w.cfg.run_dir.join("issue-7-r1").exists());
+    let events = w
+        .ledger
+        .events(EventFilter::kind("follow_up.round"))
+        .unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].payload["started"], false);
+    assert!(w.ledger.open_reservations().unwrap().is_empty());
+}
+
 /// A real round whose day ends right before it starts leaves no run and uses no round up.
 #[test]
 fn a_round_that_expires_before_it_starts_does_not_count() {

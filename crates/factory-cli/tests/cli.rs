@@ -31,13 +31,13 @@ fn init_events_and_intents_on_a_fresh_ledger() {
     assert!(init.status.success(), "{}", text(&init.stderr));
     let out = text(&init.stdout);
     assert!(out.contains(&format!("created {}", db.display())), "{out}");
-    assert!(out.contains("schema 1, 1 events"), "{out}");
+    assert!(out.contains("schema 2, 2 events"), "{out}");
 
     let events = run(&db, &["events"]);
     assert!(events.status.success(), "{}", text(&events.stderr));
     let out = text(&events.stdout);
     assert!(
-        out.contains("ledger.migrated") && out.contains("1 events"),
+        out.contains("ledger.migrated") && out.contains("2 events"),
         "{out}"
     );
 
@@ -49,7 +49,7 @@ fn init_events_and_intents_on_a_fresh_ledger() {
     assert!(json.status.success());
     let json = text(&json.stdout);
     let lines: Vec<&str> = json.lines().collect();
-    assert_eq!(lines.len(), 1);
+    assert_eq!(lines.len(), 2);
     let event: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
     assert_eq!(event["kind"], "ledger.migrated");
     assert_eq!(event["sequence"], 1);
@@ -67,7 +67,7 @@ fn init_events_and_intents_on_a_fresh_ledger() {
     let again = run(&db, &["init"]);
     assert!(again.status.success());
     assert!(text(&again.stdout).contains(&format!("opened {}", db.display())));
-    assert!(text(&again.stdout).contains("schema 1, 1 events"));
+    assert!(text(&again.stdout).contains("schema 2, 2 events"));
 }
 
 #[test]
@@ -166,13 +166,13 @@ fn a_ledger_with_a_newer_schema_is_refused_with_its_code() {
     assert!(run(&db, &["init"]).status.success());
 
     let newer = rusqlite::Connection::open(&db).unwrap();
-    newer.pragma_update(None, "user_version", 2).unwrap();
+    newer.pragma_update(None, "user_version", 3).unwrap();
     drop(newer);
 
     let refused = run(&db, &["events"]);
     assert_eq!(refused.status.code(), Some(1));
     let err = text(&refused.stderr);
     assert!(err.contains("SCHEMA_TOO_NEW"), "{err}");
-    assert!(err.contains("ledger schema 2 is newer"), "{err}");
+    assert!(err.contains("ledger schema 3 is newer"), "{err}");
     assert_eq!(text(&refused.stdout), "");
 }

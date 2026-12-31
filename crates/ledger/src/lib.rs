@@ -26,6 +26,7 @@ mod intent;
 mod ledger;
 pub mod redact;
 mod schema;
+mod slots;
 mod writer_lock;
 
 pub use destination::{Check, Destination, OwnerApproval, Recheck, Sent};
@@ -39,6 +40,7 @@ pub use intent::{
 };
 pub use ledger::{Decision, DecisionContext, EventFilter, Ledger, Tx, Verdict};
 pub use schema::{EVENT_SCHEMA_VERSION, MigrateOutcome, SCHEMA_VERSION};
+pub use slots::{Amount, NewReservation, Reservation, Share};
 
 /// The schema version a ledger file has. Refuses a newer schema exactly like
 /// opening the ledger does, and writes nothing.
