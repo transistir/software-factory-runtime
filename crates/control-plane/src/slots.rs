@@ -82,9 +82,9 @@ fn left(host: &sandbox::Host, nodes: &policy::Nodes, room_to_start: u64) -> Offe
         disk,
     };
     Offer {
-        // Never more memory than is available right now.
+        // The reserve comes off what is available, so a run never uses the host's part.
         now: Amount {
-            memory: idle.memory.min(host.memory_available),
+            memory: host.memory_available.saturating_sub(keep_memory),
             ..idle
         },
         idle,
@@ -190,8 +190,8 @@ mod tests {
     /// Memory other programs use now may come back; a machine too small for a run stays so.
     #[test]
     fn a_busy_host_is_not_called_too_small() {
-        let busy = left(&host(16 * GB, GB), &NODES, 0);
-        assert_eq!((busy.now.memory, busy.idle.memory), (GB, 13 * GB));
+        let busy = left(&host(16 * GB, 5 * GB), &NODES, 0);
+        assert_eq!((busy.now.memory, busy.idle.memory), (2 * GB, 13 * GB));
         assert!(!never_fits(&busy));
 
         let small = left(&host(6 * GB, 6 * GB), &NODES, 0);
