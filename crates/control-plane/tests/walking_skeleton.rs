@@ -109,6 +109,11 @@ fn plain_config(run_dir: &Path, roles_dir: &Path) -> Config {
         roles_dir: roles_dir.into(),
         builder: Builder::Default,
         free_models: None,
+        offer: Some(ledger::Amount {
+            cpu_milli: 64_000,
+            memory: 256 << 30,
+            disk: 1024 << 30,
+        }),
     }
 }
 
@@ -462,6 +467,11 @@ fn world() -> World {
         roles_dir: factory_roles(),
         builder: Builder::Default,
         free_models: None,
+        offer: Some(ledger::Amount {
+            cpu_milli: 64_000,
+            memory: 256 << 30,
+            disk: 1024 << 30,
+        }),
     };
     World {
         _dir: dir,

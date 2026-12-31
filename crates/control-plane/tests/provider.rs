@@ -65,6 +65,11 @@ fn config() -> Config {
         roles_dir: roles,
         builder: Builder::Default,
         free_models: None,
+        offer: Some(ledger::Amount {
+            cpu_milli: 64_000,
+            memory: 256 << 30,
+            disk: 1024 << 30,
+        }),
     }
 }
 
