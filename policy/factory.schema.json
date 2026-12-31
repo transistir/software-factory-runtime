@@ -12,7 +12,7 @@
       "propertyNames": { "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$" },
       "additionalProperties": { "$ref": "#/$defs/repo" }
     },
-    "build": { "$ref": "#/$defs/build", "properties": { "zero_retention_through": false } },
+    "build": { "$ref": "#/$defs/build", "properties": { "zero_retention_through": false, "fallback": false } },
     "strong_build": { "$ref": "#/$defs/build", "properties": { "source": false } },
     "evaluation": {
       "type": "object",
@@ -54,6 +54,13 @@
           "format": "date",
           "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
         },
+        "fallback": {
+          "type": "object",
+          "description": "Used from the day after zero_retention_through, while the provider's model list says the model keeps nothing and trains on nothing.",
+          "required": ["model"],
+          "additionalProperties": false,
+          "properties": { "model": { "type": "string", "minLength": 1 } }
+        },
         "source": {
           "type": "object",
           "required": ["name"],
@@ -67,7 +74,8 @@
         }
       },
       "dependentSchemas": {
-        "source": { "properties": { "route": { "const": "openrouter" } } }
+        "source": { "properties": { "route": { "const": "openrouter" } } },
+        "fallback": { "properties": { "route": { "const": "opencode-go" } } }
       }
     },
     "repo": {

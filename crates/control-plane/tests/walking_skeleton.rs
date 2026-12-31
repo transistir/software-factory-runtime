@@ -1224,7 +1224,8 @@ fn an_expired_strong_builder_stops_before_work_starts() {
 
     let dir = tempfile::tempdir().unwrap();
     let (mut ledger, _) = Ledger::init(&dir.path().join("ledger.db")).unwrap();
-    let policy = Policy::parse(&POLICY.replace("2026-12-31", "2000-01-01")).unwrap();
+    let mut policy = Policy::parse(&POLICY.replace("2026-12-31", "2000-01-01")).unwrap();
+    policy.strong_build.as_mut().unwrap().fallback = None;
     let profile = Profile::parse(PROFILE).unwrap();
     let mut cfg = plain_config(&dir.path().join("runs"), &factory_roles());
     cfg.builder = Builder::Strong;

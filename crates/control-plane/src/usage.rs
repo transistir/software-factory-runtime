@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use broker::server::{Response, Upstream};
 use broker::{Outbound, Refusal};
-use policy::RetentionExpired;
+use policy::{Retention, RetentionExpired};
 use serde::Serialize;
 use serde_json::Value;
 use time::{Date, OffsetDateTime};
@@ -109,15 +109,15 @@ impl Usage {
 /// An upstream that counts what passes through it.
 pub(crate) struct Metered {
     inner: Arc<dyn Upstream>,
-    zero_retention_through: Option<Date>,
+    retention: Retention,
     seen: Mutex<Usage>,
 }
 
 impl Metered {
-    pub(crate) fn new(inner: Arc<dyn Upstream>, zero_retention_through: Option<Date>) -> Self {
+    pub(crate) fn new(inner: Arc<dyn Upstream>, retention: impl Into<Retention>) -> Self {
         Self {
             inner,
-            zero_retention_through,
+            retention: retention.into(),
             seen: Mutex::default(),
         }
     }
@@ -127,9 +127,7 @@ impl Metered {
     }
 
     fn send_on(&self, out: &Outbound, today: Date) -> Result<Response, Refusal> {
-        if let Err(expired) =
-            RetentionExpired::check(&out.route, self.zero_retention_through, today)
-        {
+        if let Err(expired) = RetentionExpired::check(&out.route, self.retention, today) {
             self.seen.lock().unwrap().retention_expired = Some(expired);
             return Err(Refusal::RetentionExpired(expired.to_string()));
         }

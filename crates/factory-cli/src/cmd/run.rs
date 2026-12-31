@@ -396,7 +396,7 @@ pub fn smoke(path: &Path, builder: BuilderArg) -> ExitCode {
     finish((|| {
         let l = load(path, builder.into())?;
         if let Some(build) = l.policy.builder(l.config.builder) {
-            build.check_retention().map_err(|e| e.to_string())?;
+            build.now().check_retention().map_err(|e| e.to_string())?;
         }
         let (mut ledger, _) = Ledger::init(&l.ledger).map_err(|e| e.to_string())?;
         // Smoke reads no issue and opens no PR: GitHub is not touched.

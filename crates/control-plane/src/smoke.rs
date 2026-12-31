@@ -85,22 +85,24 @@ fn file_version(path: &Path) -> Result<String, WalkError> {
     Ok(format!("sha256:{:x}", hash.finalize()))
 }
 
-/// The builder this run uses, as the policy names it, while its retention agreement holds.
+/// The builder this run uses, as the policy names it, while its retention agreement holds;
+/// after that its stand-in, if it has one.
 pub(crate) fn chosen(policy: &Policy, cfg: &Config) -> Result<Build, WalkError> {
-    let build = named(policy, cfg)?;
+    let build = named(policy, cfg, time::OffsetDateTime::now_utc().date())?;
     build.check_retention()?;
-    Ok(build.clone())
+    Ok(build)
 }
 
-/// The same builder whatever the day, for work that calls no model.
-pub(crate) fn named<'a>(policy: &'a Policy, cfg: &Config) -> Result<&'a Build, WalkError> {
-    policy.builder(cfg.builder).ok_or_else(|| {
+/// The builder for `today` (UTC), its agreement not checked, for work that may call no model.
+pub(crate) fn named(policy: &Policy, cfg: &Config, today: time::Date) -> Result<Build, WalkError> {
+    let build = policy.builder(cfg.builder).ok_or_else(|| {
         let table = match cfg.builder {
             Builder::Default => "build",
             Builder::Strong => "strong_build",
         };
         WalkError::Step(format!("policy has no [{table}] table"))
-    })
+    })?;
+    Ok(build.on(today))
 }
 
 /// The entry the walk builds with, as the ledger names it. For a provider whose model ids
@@ -117,7 +119,7 @@ pub fn entry(
         route: build.route.clone(),
         model: build.model.clone(),
         role_version: role.version.clone(),
-        canonical_model: provider(&build.route)?.canonical_model(&build.model, upstream)?,
+        canonical_model: provider(&build.route)?.canonical_model(build, upstream)?,
     })
 }
 
@@ -154,10 +156,7 @@ pub(crate) fn start_broker(
         routes: vec![route],
         registered_secrets: out.push_token.iter().filter_map(Credential::held).collect(),
     };
-    let metered = Arc::new(Metered::new(
-        out.model.clone(),
-        build.zero_retention_through,
-    ));
+    let metered = Arc::new(Metered::new(out.model.clone(), build.retention()));
     let (model, audit) = (metered.clone(), refusals.clone() as Arc<dyn Audit>);
     std::thread::spawn(move || server::serve(listener, Arc::new(broker), model, audit));
     Ok((socket, refusals, metered))
@@ -261,8 +260,22 @@ pub fn smoke(
             Err(why) => Smoked::Waiting(why),
         });
     }
-    let entry = entry(cfg, &build, &role, out.model.as_ref())?;
-    Ok(smoke_entry(ledger, policy, repo, cfg, out, &build, &entry, false)?.0)
+    let smoke_one = |ledger: &mut Ledger, build: &Build| {
+        let entry = entry(cfg, build, &role, out.model.as_ref())?;
+        Ok::<_, WalkError>(smoke_entry(ledger, policy, repo, cfg, out, build, &entry, false)?.0)
+    };
+    let smoked = smoke_one(ledger, &build)?;
+    // The stand-in takes over by itself on the day after the agreement, so it is tried now.
+    // It decides nothing yet: how it ended is only said.
+    if smoked == Smoked::Passed
+        && let Some(other) = build.stand_in()
+    {
+        match smoke_one(ledger, &other) {
+            Ok(end) => eprintln!("factory: the stand-in {}: {end:?}", other.model),
+            Err(e) => eprintln!("factory: the stand-in {} was not tried: {e}", other.model),
+        }
+    }
+    Ok(smoked)
 }
 
 /// What a source's candidate needs besides the finished task: the model answered, and the

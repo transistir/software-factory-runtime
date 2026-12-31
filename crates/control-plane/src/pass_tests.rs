@@ -486,7 +486,10 @@ fn expired() -> policy::RetentionExpired {
 fn policy_through(day: time::Date) -> Policy {
     let text = include_str!("../../../policy/factory.toml");
     let mut policy = Policy::parse(text).unwrap();
-    policy.strong_build.as_mut().unwrap().zero_retention_through = Some(day);
+    let strong = policy.strong_build.as_mut().unwrap();
+    strong.zero_retention_through = Some(day);
+    // Its stand-in would go on after the day; the tests here are about having none.
+    strong.fallback = None;
     policy
 }
 
@@ -2206,6 +2209,25 @@ fn a_missing_retention_date_allows_a_card_but_holds_a_paid_round() {
         matches!(held, Followed::Held(why) if why.contains("strong_build.zero_retention_through"))
     );
     assert!(w.given.is_empty());
+}
+
+/// With a stand-in, the end of the agreement holds no round back.
+#[test]
+fn a_round_goes_on_with_the_stand_in_after_expiry() {
+    let mut w = world();
+    w.policy = expired_policy();
+    w.policy.strong_build.as_mut().unwrap().fallback = Some(policy::Fallback {
+        model: "glm-5.4".into(),
+    });
+    w.cfg.builder = policy::Builder::Strong;
+    assert_eq!(
+        crate::smoke::chosen(&w.policy, &w.cfg).unwrap().model,
+        "glm-5.4"
+    );
+    w.github.head.replace(red_head());
+    w.ends = vec![no_change("It needs a fix.")];
+    w.pass();
+    assert_eq!(w.given.len(), 1);
 }
 
 #[test]
