@@ -1,12 +1,12 @@
 //! One walk of one labelled issue (SK-01).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use adapters::github::{Get, Poll};
+use adapters::github::{Get, OpenPull, Poll};
 use adapters::harness::{self, Attempt, Outcome};
 use broker::server::Upstream;
 use effects::git::ForkPush;
@@ -983,6 +983,109 @@ fn owners_issues(policy: &Policy, repo: &str, mut poll: Poll) -> Poll {
     poll
 }
 
+/// The open pull requests whose word the factory takes on what they fix. Anybody can open
+/// one, so only an owner's counts, or one by somebody GitHub calls an owner, member or
+/// collaborator of the repository. The factory's own are left out: its ledger and
+/// [`earlier_pr`] handle those.
+fn others_pulls(
+    policy: &Policy,
+    cfg: &Config,
+    api: &dyn Get,
+    repo: &str,
+) -> Result<Vec<OpenPull>, String> {
+    let owners = policy.repos.get(repo).map(|r| &r.owners);
+    let mut pulls = adapters::github::open_pulls(api, repo)
+        .map_err(|e| format!("cannot read open pull requests: {e}"))?;
+    pulls.retain(|pr| {
+        let trusted = owners.is_some_and(|all| all.contains(&pr.author))
+            || matches!(pr.association.as_str(), "OWNER" | "MEMBER" | "COLLABORATOR");
+        let own = pr.head_owner.eq_ignore_ascii_case(&cfg.fork_owner)
+            && pr.head_branch.starts_with("factory/");
+        trusted && !own
+    });
+    Ok(pulls)
+}
+
+/// Why somebody else is already fixing the issue, if one of [`others_pulls`] says so.
+fn claimed(pulls: &[OpenPull], repo: &str, number: u64) -> Option<String> {
+    pulls
+        .iter()
+        .find(|pr| adapters::github::closes(&pr.body, repo, number))
+        .map(|pr| format!("open pull request #{} says it closes it", pr.number))
+}
+
+/// [`claimed`], reading the pull requests now; when they cannot be read, that is why.
+fn claimed_now(
+    policy: &Policy,
+    cfg: &Config,
+    api: &dyn Get,
+    repo: &str,
+    number: u64,
+) -> Option<String> {
+    match others_pulls(policy, cfg, api, repo) {
+        Ok(pulls) => claimed(&pulls, repo, number),
+        Err(why) => Some(why),
+    }
+}
+
+/// Passes over the new issues that somebody is already fixing, saying each once a walk.
+fn unclaimed(
+    ledger: &Ledger,
+    policy: &Policy,
+    cfg: &Config,
+    api: &dyn Get,
+    mut poll: Poll,
+    said: &mut BTreeSet<u64>,
+) -> Result<Poll, WalkError> {
+    let mut new = Vec::new();
+    for issue in &poll.issues {
+        if intake::attempts(ledger, &intake::dedupe_key(issue))? == 0 {
+            new.push((issue.repo.clone(), issue.number));
+        }
+    }
+    let Some((repo, _)) = new.first() else {
+        return Ok(poll);
+    };
+    let pulls = others_pulls(policy, cfg, api, repo).map_err(step("poll"))?;
+    for (repo, number) in &new {
+        if let Some(why) = claimed(&pulls, repo, *number) {
+            if said.insert(*number) {
+                eprintln!("factory: passed over issue #{number}: {why}");
+            }
+            poll.issues.retain(|i| i.number != *number);
+        }
+    }
+    Ok(poll)
+}
+
+/// Why a build is not worth verifying, read right after it: the issue was closed or lost its
+/// label, or, before a first pull request, somebody else's now says it closes it. The check
+/// before the push stays.
+pub(crate) fn overtaken(
+    policy: &Policy,
+    cfg: &Config,
+    out: &Outside<'_>,
+    repo: &str,
+    number: u64,
+    first: bool,
+) -> Option<String> {
+    match adapters::github::poll_labelled(out.issues, repo, &cfg.label) {
+        Ok(poll) if poll.issues.iter().any(|i| i.number == number) => {}
+        Ok(_) => {
+            return Some(format!(
+                "issue #{number} is no longer open with the label {}",
+                cfg.label
+            ));
+        }
+        Err(e) => return Some(format!("cannot read issue #{number} again: {e}")),
+    }
+    // A follow-up round works on the factory's pull request, which is open already.
+    if !first {
+        return None;
+    }
+    claimed_now(policy, cfg, out.issues, repo, number)
+}
+
 /// The issue this cycle would take in; only reads. Without `retry`, which asks for one
 /// issue, one that no free model may see is passed over for the next new one, and is the
 /// answer only when no other is left.
@@ -1495,6 +1598,10 @@ pub(crate) fn build_and_verify(
         }
         return Ok(Err(Walked::NoChange));
     }
+    // Verification takes many minutes; what would hold the push anyway stops it here.
+    if let Some(why) = overtaken(policy, cfg, out, repo, number, earlier.is_none()) {
+        return Ok(Err(Walked::EffectHeld(format!("push: {why}"))));
+    }
     // A nested repository (Git reports it with a trailing slash) would be committed as a
     // link to a commit nobody can review, and Git runs its configuration when it looks in.
     if let Some(nested) = changed.iter().find(|p| p.ends_with('/')) {
@@ -1700,15 +1807,22 @@ fn cycle(
     }
 
     // Intake.
-    let read_issues = || {
+    // A retry names its issue and is told why not, below; otherwise an issue that somebody is
+    // already fixing is left out of the poll.
+    let mut said = BTreeSet::new();
+    let mut read_issues = |ledger: &Ledger| {
         let poll =
             adapters::github::poll_labelled(out.issues, repo, &cfg.label).map_err(step("poll"))?;
-        Ok::<_, WalkError>(match asked {
+        let poll = match asked {
             Some(_) => poll,
             None => owners_issues(policy, repo, poll),
-        })
+        };
+        match retry {
+            Some(_) => Ok(poll),
+            None => unclaimed(ledger, policy, cfg, out.issues, poll, &mut said),
+        }
     };
-    let mut poll = read_issues()?;
+    let mut poll = read_issues(ledger)?;
     if let Some(number) = retry {
         let Some(issue) = next_issue(ledger, &poll, retry)? else {
             return Ok(Walked::NotRetried(format!(
@@ -1724,7 +1838,9 @@ fn cycle(
         if let Some(why) = crate::recovery::settle(ledger, &intake::dedupe_key(issue), asked)? {
             return Ok(Walked::NotRetried(why));
         }
-        if let Some(why) = earlier_pr(out.rest, repo, &cfg.fork_owner, number, earlier) {
+        if let Some(why) = earlier_pr(out.rest, repo, &cfg.fork_owner, number, earlier)
+            .or_else(|| claimed_now(policy, cfg, out.issues, repo, number))
+        {
             return Ok(Walked::NotRetried(why));
         }
     }
@@ -1789,7 +1905,7 @@ fn cycle(
             // Smoke runs take minutes: the issue may have been closed, edited or marked as
             // security work since. When it cannot be read, nothing is taken in, but the
             // decision its smoke runs led to is still recorded.
-            poll = match read_issues() {
+            poll = match read_issues(ledger) {
                 Ok(poll) => poll,
                 Err(e) => {
                     let _ = selection.conclude(ledger, policy)?;
@@ -1815,7 +1931,9 @@ fn cycle(
         if retry.is_some() {
             let earlier = intake::attempts(ledger, &intake::dedupe_key(issue))?;
             let owner = &cfg.fork_owner;
-            if let Some(why) = earlier_pr(out.rest, repo, owner, issue.number, earlier) {
+            if let Some(why) = earlier_pr(out.rest, repo, owner, issue.number, earlier)
+                .or_else(|| claimed_now(policy, cfg, out.issues, repo, issue.number))
+            {
                 return Ok(Walked::NotRetried(why));
             }
         }

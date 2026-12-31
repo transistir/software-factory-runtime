@@ -83,6 +83,8 @@ impl Get for Issues {
         let labels: Vec<_> = self.labels.iter().map(|l| json!({ "name": l })).collect();
         Ok(if path.contains("/issues?state=open") {
             json!([{ "number": 7, "title": "t", "body": "b", "labels": labels, "user": { "login": "luandro", "type": "User" } }])
+        } else if path.contains("/pulls?state=open") {
+            json!([])
         } else {
             json!([{ "event": "labeled", "label": { "name": "factory:skeleton" }, "actor": { "login": self.by } }])
         })

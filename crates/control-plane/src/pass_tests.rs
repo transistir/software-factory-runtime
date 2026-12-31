@@ -24,6 +24,9 @@ struct GitHub {
     pull: RefCell<Value>,
     /// The one labelled issue: its number and author, and who put the label on it.
     issue: RefCell<(u64, &'static str, &'static str)>,
+    /// The open pull requests of the target, and a second labelled issue after the first.
+    listed: RefCell<Value>,
+    later: RefCell<Option<u64>>,
     /// The check runs of the candidate and of the base.
     head: RefCell<Vec<Value>>,
     base: RefCell<Vec<Value>>,
@@ -107,13 +110,18 @@ impl adapters::github::Get for GitHub {
             "/pulls/12/reviews" => self.reviews.borrow().clone().into(),
             "/pulls/12/comments" => self.lines.borrow().clone().into(),
             "/issues/12/comments" => self.comments.borrow().clone().into(),
+            "/pulls" => self.listed.borrow().clone(),
             "/issues" => {
                 let (number, author, _) = *self.issue.borrow();
-                json!([{
-                    "number": number, "title": "t", "body": "b",
-                    "labels": [{ "name": "factory:skeleton" }],
-                    "user": { "login": author, "type": "User" },
-                }])
+                let later = *self.later.borrow();
+                let all = std::iter::once(number).chain(later).map(|number| {
+                    json!({
+                        "number": number, "title": "t", "body": "b",
+                        "labels": [{ "name": "factory:skeleton" }],
+                        "user": { "login": author, "type": "User" },
+                    })
+                });
+                Value::Array(all.collect())
             }
             p if p.starts_with("/issues/") && p.ends_with("/events") => json!([{
                 "event": "labeled", "label": { "name": "factory:skeleton" },
@@ -326,6 +334,8 @@ fn world() -> World {
         drop_post: false.into(),
         refuse: None.into(),
         first: base.clone(),
+        listed: json!([]).into(),
+        later: None.into(),
     };
     let poll = adapters::github::poll_labelled(&github, REPO, "factory:skeleton").unwrap();
     intake::record(&mut ledger, &policy, &poll.issues[0]).unwrap();
@@ -2418,4 +2428,148 @@ fn an_expired_builder_skips_the_base_suite() {
     assert!(matches!(error, WalkError::RetentionExpired(_)), "{error}");
     assert!(!run_dir.exists());
     assert!(crate::walk::failed_before_the_build(&w.ledger, "issue-7-2", &error).unwrap());
+}
+
+/// An open pull request of the target that says it closes `number`.
+fn closing(number: u64, login: &str, association: &str, head: (&str, &str)) -> Value {
+    json!({
+        "number": 260, "body": format!("Closes #{number}"),
+        "user": { "login": login }, "author_association": association,
+        "head": { "ref": head.1, "repo": { "owner": { "login": head.0 } } },
+    })
+}
+
+impl World {
+    /// A walk the factory starts by itself; one that takes an issue in ends at the clone.
+    fn walk_unasked(&mut self, retry: Option<u64>) -> Result<Walked, WalkError> {
+        let out = outside(&self.github);
+        let (ledger, policy) = (&mut self.ledger, &self.policy);
+        crate::walk::walk_for(ledger, policy, &self.profile, &self.cfg, &out, retry, None)
+    }
+
+    fn created(&self) -> Vec<u64> {
+        let all = self.ledger.events(EventFilter::kind(intake::CREATED));
+        let numbers = all.unwrap().into_iter().skip(1);
+        numbers
+            .map(|e| e.payload["external_ref"].as_u64().unwrap())
+            .collect()
+    }
+}
+
+/// Somebody is already fixing it: nothing is taken in, reserved or counted. Only an owner or
+/// a member's word counts, so a stranger's pull request cannot hold the factory back, and the
+/// factory's own pull requests are handled elsewhere.
+#[test]
+fn an_issue_an_open_pull_request_closes_is_passed_over() {
+    for (login, association, head, passed_over) in [
+        ("luandro", "NONE", ("luandro", "fix"), true),
+        ("friend", "MEMBER", ("friend", "fix"), true),
+        (
+            "friend",
+            "COLLABORATOR",
+            ("friend", "factory/issue-8"),
+            true,
+        ),
+        ("stranger", "CONTRIBUTOR", ("stranger", "fix"), false),
+        ("stranger", "NONE", ("stranger", "fix"), false),
+        (
+            "bot",
+            "COLLABORATOR",
+            ("factory-fork", "factory/issue-8"),
+            false,
+        ),
+    ] {
+        let mut w = world();
+        w.can_build();
+        w.github.issue.replace((8, "luandro", "luandro"));
+        w.github
+            .listed
+            .replace(json!([closing(8, login, association, head)]));
+        let walked = w.walk_unasked(None);
+        if passed_over {
+            assert!(
+                matches!(walked, Ok(Walked::NothingNew)),
+                "{login}: {walked:?}"
+            );
+            assert_eq!(w.created(), [0_u64; 0], "{login}");
+            let reserved = w.ledger.events(EventFilter::kind("slot.reserved"));
+            assert!(reserved.unwrap().is_empty(), "{login}");
+        } else {
+            assert!(walked.is_err(), "{login}: {walked:?}");
+            assert_eq!(w.created(), [8], "{login}");
+        }
+    }
+}
+
+#[test]
+fn the_next_issue_is_taken_instead_of_a_claimed_one() {
+    let mut w = world();
+    w.can_build();
+    w.github.issue.replace((8, "luandro", "luandro"));
+    w.github.later.replace(Some(9));
+    let pr = closing(8, "luandro", "OWNER", ("luandro", "fix"));
+    w.github.listed.replace(json!([pr]));
+    assert!(
+        w.walk_unasked(None).is_err(),
+        "there is no repository to clone"
+    );
+    assert_eq!(w.created(), [9]);
+}
+
+#[test]
+fn a_retry_of_a_claimed_issue_is_refused() {
+    let mut w = world();
+    w.can_build();
+    w.github.issue.replace((8, "luandro", "luandro"));
+    let pr = closing(8, "luandro", "OWNER", ("luandro", "fix"));
+    w.github.listed.replace(json!([pr]));
+    let walked = w.walk_unasked(Some(8)).unwrap();
+    assert!(
+        matches!(&walked, Walked::NotRetried(why) if why.contains("#260")),
+        "{walked:?}"
+    );
+}
+
+#[test]
+fn nothing_is_taken_when_the_pull_requests_cannot_be_read() {
+    let mut w = world();
+    w.can_build();
+    w.github.issue.replace((8, "luandro", "luandro"));
+    w.github
+        .listed
+        .replace(json!({ "message": "rate limited" }));
+    let failed = w.walk_unasked(None).unwrap_err().to_string();
+    assert!(failed.starts_with("poll: "), "{failed}");
+    assert_eq!(w.created(), [0_u64; 0]);
+}
+
+/// Read again after the build: what would hold the push anyway saves the verification.
+#[test]
+fn an_overtaken_build_is_not_verified() {
+    let w = world();
+    let out = outside(&w.github);
+    let why = |first| crate::walk::overtaken(&w.policy, &w.cfg, &out, REPO, 7, first);
+    assert_eq!(why(true), None);
+
+    let pr = closing(7, "luandro", "OWNER", ("luandro", "fix"));
+    w.github.listed.replace(json!([pr]));
+    assert!(why(true).unwrap().contains("#260"));
+    // A follow-up round works on the factory's own pull request, which is open already.
+    assert_eq!(why(false), None);
+
+    w.github.listed.replace(json!("not a list"));
+    assert!(
+        why(true)
+            .unwrap()
+            .starts_with("cannot read open pull requests")
+    );
+
+    w.github.listed.replace(json!([]));
+    w.github.issue.replace((8, "luandro", "luandro"));
+    for first in [true, false] {
+        assert_eq!(
+            why(first).unwrap(),
+            "issue #7 is no longer open with the label factory:skeleton"
+        );
+    }
 }
