@@ -15,6 +15,7 @@
 # the factory changes that. Needs systemd 256 or newer.
 set -euo pipefail
 set +x
+mask=$(umask)
 umask 077
 ulimit -c 0
 
@@ -56,6 +57,8 @@ run() {
         export "$name=$value"
     done
     unset value
+    # The command's own files are its own affair: a sandbox user must be able to read some.
+    umask "$mask"
     exec "$@"
 }
 
@@ -79,6 +82,9 @@ selftest() {
         out=$(FACTORY_FORK_TOKEN=x bash "$0" run OPENROUTER_API_KEY -- sh -c 'echo "${FACTORY_FORK_TOKEN-unset}"')
         [ "$out" = unset ] || die "a key nobody named was passed on"
         ok "the command gets only the keys named"
+        out=$(umask 0027; bash "$0" run OPENROUTER_API_KEY -- sh -c umask)
+        [ "$out" = 0027 ] || die "the command's file mode changed"
+        ok "the command keeps the caller's file mode"
         ! (printf '\n' | save OPENROUTER_API_KEY) 2>/dev/null || die "an empty key was saved"
         printf '%s\n' "$fake-2" | save OPENROUTER_API_KEY
         [ "$(bash "$0" run OPENROUTER_API_KEY -- sh -c 'printf %s "$OPENROUTER_API_KEY"')" = "$fake-2" ] || die "the new value is not used"
