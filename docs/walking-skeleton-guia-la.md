@@ -53,6 +53,16 @@ Each selection is one decision of the rule `select_builder` in the ledger. Its s
 
 `factory replay targets/guia-la/factory-run.toml` re-runs every recorded decision from the ledger and checks that each gives the same rule id and action.
 
+### Saving the keys
+
+`deploy/keys.sh` keeps the keys on the factory host, so that you type them once. Each one is encrypted by `systemd-creds` for your user on that host. It needs systemd 256 or newer, and no administrator password.
+
+1. `deploy/keys.sh test` tries it with a made-up value and asks for no key.
+2. `deploy/keys.sh set` asks for `FACTORY_GITHUB_TOKEN`, `FACTORY_FORK_TOKEN` and `OPENROUTER_API_KEY`. Name a key to replace only that one, or to add another: `deploy/keys.sh set OPENCODE_GO_API_KEY`. The old file is kept in `old/`, still encrypted.
+3. Put `deploy/keys.sh run <keys, with commas> --` in front of a factory command. It opens those keys for that command only: a smoke run needs the model provider's key, and `factory run`, `factory work` and `factory follow-up` need the two GitHub tokens as well.
+
+The encryption protects a copied file or a backup. It does not protect the keys from other programs of the same user, such as coding agents: those can open them as well, at any time. Give each token only the repository and the permissions it needs and an end date, and put a spending limit on the model provider's key. Only a Linux user of its own for the factory separates them. After the host is installed again, type the keys again.
+
 ### The factory's own GitHub account
 
 With two tokens of yours, everything the factory writes on GitHub shows your name. With a GitHub App it shows the App's, such as `my-factory[bot]`, and your name is left to you and to whatever else signs in as you. The factory's own pull requests, comments and pushes are all it covers: other agents that use your login still look like you.
