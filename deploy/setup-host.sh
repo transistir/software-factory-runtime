@@ -144,6 +144,7 @@ Done. What is left is yours, for each target (targets/README.md has the list):
   1. Put the keys in this shell's environment: OPENROUTER_API_KEY (OPENCODE_GO_API_KEY only
      for --builder strong), and for GitHub either FACTORY_GITHUB_APP_ID and
      FACTORY_GITHUB_APP_KEY_FILE, or FACTORY_GITHUB_TOKEN and FACTORY_FORK_TOKEN.
+     deploy/keys.sh saves them encrypted, so that you type them once.
   2. $opt/factory confirm targets/<name>/factory-run.toml fork --by <your login>
      $opt/factory confirm targets/<name>/factory-run.toml systems --by <your login> --systems <its connected systems>
   3. $opt/factory smoke targets/<name>/factory-run.toml, which must print Passed.
